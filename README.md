@@ -1,0 +1,69 @@
+# PDL_WebCrawler
+
+`pdl_web_crawler.pl` visits a list of places about [PDL](https://pdl.perl.org) and writes a Markdown report of what is new since the last run:
+
+- GitHub issues and pull requests, with their comments, reviews, edited texts and checkboxes
+- GitHub Discussions, down to the replies
+- pushes: commits, tags and failed CI runs
+- new releases on CPAN
+- new lines on ordinary web pages, such as a mailing list archive
+
+It also finds your name where it is written without an `@`, for which GitHub sends no notification.
+
+The report begins with what mentions you, then what you take part in, then your keywords, then the rest. It says whether you have answered since, and ends with a table of the open items where somebody else wrote last. The quoted text is an excerpt, not a summary: requests ("please", "could you") and paragraphs with your name are kept first.
+
+A place that could not be read is named at the top of the report, and is read again from the same point the next time.
+
+## Use
+
+Needs perl 5.26 or later with its core modules, and `curl`.
+
+```sh
+mkdir -p ~/.pdl_web_crawler
+cp pdl_web_crawler.example.json ~/.pdl_web_crawler/config.json    # then replace YOUR-GITHUB-NAME in it
+perl pdl_web_crawler.pl --list         # the places it will visit
+perl pdl_web_crawler.pl                # visit them and write a report
+```
+
+| Option | Meaning |
+|---|---|
+| `--since 7` | show the last 7 days, or since a date such as `2026-12-20`, including what was reported before |
+| `--dry-run` | print the report, and do not count this as a run |
+| `--list` | list the places, without using the network |
+| `--lang ja` | messages and report in Japanese; `"language": "ja"` in the configuration does the same |
+| `--verbose` | show every request |
+
+The first run goes back 3 days. A web page is only recorded at the first run, and its changes are shown from the second run on.
+
+## GitHub token
+
+Without a token, GitHub answers 60 requests per hour, Discussions cannot be read, and pushes are only named. With one, a run over the 100 or so repositories of [PDLPorters](https://github.com/PDLPorters) took about 210 requests.
+
+A [fine-grained token](https://github.com/settings/personal-access-tokens/new) with access to "Public repositories" and no further permission is enough. The script reads it from the environment variable `GITHUB_TOKEN`, or from `~/.pdl_web_crawler/token`:
+
+```sh
+(umask 077; cat > ~/.pdl_web_crawler/token)    # paste the token, then Enter and Ctrl-D
+```
+
+## Files
+
+Everything personal is outside this repository, in `~/.pdl_web_crawler/`: `config.json`, `token`, `state.json` (what was seen) and `reports/`.
+
+## Limits
+
+- IRC is not read.
+- GitHub is found through its search, which the script asks for one day more than needed, because new items can appear there late.
+- Of a comment in Discussions, the first 100 replies are read.
+- Web pages are compared line by line as text. Pages that need JavaScript or a login are not read.
+
+## Tests
+
+```sh
+prove t/
+```
+
+The tests do not use the network. `t/fake_curl.pl` takes the place of `curl` and answers from prepared data.
+
+## License
+
+The same terms as Perl itself; see [LICENSE](LICENSE). How AI was used is in [AI_POLICY.md](AI_POLICY.md).

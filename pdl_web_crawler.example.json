@@ -1,0 +1,47 @@
+# Configuration of pdl_web_crawler.pl.  It is JSON, but comments after # and a comma after the
+# last element are allowed.  Copy it to ~/.pdl_web_crawler/config.json and replace
+# YOUR-GITHUB-NAME.  Every part may be left out.
+{
+  "language": "en",                            # en or ja
+
+  # A text with one of these counts as mentioning you, with or without @, in any case.
+  # Add the other names you go by, such as the one you use on IRC.
+  "names": ["YOUR-GITHUB-NAME"],
+
+  "keywords": ["PDL::PP", "PDL::Doc", "FFTW3", "TriD", "OpenCV", "macOS"],
+
+  "first_run_days": 3,                         # how far the first run looks back
+
+  "github": {
+    "self": ["YOUR-GITHUB-NAME"],              # your accounts: issues and PRs anywhere on GitHub that involve them
+    "search_names": ["YOUR-GITHUB-NAME"],      # issues and PRs anywhere on GitHub that contain these words
+    "ignore": ["coveralls", "codecov"],        # comments by these are not shown; names ending in [bot] never are
+
+    "orgs": ["PDLPorters"],                    # all issues, PRs and Discussions
+    "users": ["YOUR-GITHUB-NAME"],             # issues and PRs that came to your own repositories
+    "repos": [                                 # single repositories
+      "danieljprice/giza",
+      { "repo": "dk/Prima", "only": [152] },   # only these numbers
+    ],
+    "gists": [],                               # comments on these gists (the long number in the address)
+    "pushes": [                                # commits, tags and failed CI
+      "PDLPorters",
+      # { "owner": "SOMEBODY", "detail": 0 },  # only that there was a push
+    ],
+    "discussion_days": 45,                     # Discussions that moved within this time are read down to the replies
+  },
+
+  "cpan": {
+    "prefixes": ["PDL"],                       # new releases of distributions whose name begins like this
+    "authors": ["ETJ", "CJCOLLIER"],           # and everything by these authors
+    "show_current": ["PDL"],                   # the current version of these, at every run
+  },
+
+  # Ordinary pages: the lines that are new since the last run.
+  # "only" and "ignore" are Perl patterns that choose lines; "missing_ok" waits for a page that does not exist yet.
+  "pages": [
+    { "label": "pdl-general (mailing list)", "url": "https://sourceforge.net/p/pdl/mailman/pdl-general/" },
+    { "label": "pdl-devel (mailing list)", "url": "https://sourceforge.net/p/pdl/mailman/pdl-devel/" },
+    { "label": "blogs.perl.org (lines about PDL)", "url": "https://blogs.perl.org/", "only": "\\bPDL\\b" },
+  ],
+}

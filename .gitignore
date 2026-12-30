@@ -1,0 +1,6 @@
+download/
+# private files, in case they are put here instead of ~/.pdl_web_crawler
+/config.json
+/token
+/state.json
+/reports/
