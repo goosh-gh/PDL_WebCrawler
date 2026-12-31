@@ -152,6 +152,66 @@ like part($r, '[A issue 1]'), qr/\[comment\]/, 'and does not take a comment for 
 $r = run('dry run leaves no trace');
 like $r, qr/: 0, other news: 0, small updates: 0$/m, 'nothing new after a dry run';
 
+# Own open PRs
+my $line = sub { my ($report, $n) = @_; return $report =~ /^(- \[\w+ PR $n\].*)$/m ? $1 : '' };
+my $pr = sub { my ($n, $hours, %d) = @_;    # details, comments on the code, reviews, runs
+  push @{ $db{items} }, issue('Far/away', $n, 'me', $hours, 100, pull_request => { merged_at => undef }, comments => $d{comments} ? 1 : 0);
+  my $at = "$api/repos/Far/away";
+  $db{paths}{"$at/issues/$n/comments"} = $d{comments} // [];
+  $db{paths}{"$at/pulls/$n"} = { head => { sha => "sha$n" }, draft => JSON::PP::false, mergeable_state => $d{mergeable} // 'clean' };
+  $db{paths}{"$at/pulls/$n/comments"} = [];
+  $db{paths}{"$at/pulls/$n/reviews"} = $d{reviews} // [];
+  $db{runs}{"sha$n"} = [ map { +{ name => 'ci', status => $_ ? 'completed' : 'in_progress', conclusion => $_, html_url => "https://example.org/run$n" } } @{ $d{runs} // [] } ];
+};
+my $review = sub { my ($who, $state, $hours) = @_; return { id => ++$id, user => user($who), state => $state, body => '', submitted_at => ago($hours), html_url => 'u' } };
+unlike $r, qr/## Your open PRs/, 'no section without open PRs';
+$pr->(21, 210, runs => ['success']);
+$pr->(22, 220, runs => [ 'failure', 'success' ]);
+$pr->(23, 230, runs => ['action_required'], comments => [ comment('ed', 150, 'Why?'), comment('me', 140, 'Because'), comment('coveralls', 130, 'up') ]);
+$pr->(24, 240, comments => [ comment('me', 150, 'Ping'), comment('ed', 140, 'Rebase it') ], mergeable => 'dirty');
+$pr->(25, 250, runs => [undef], reviews => [ $review->('ed', 'CHANGES_REQUESTED', 160), $review->('ed', 'APPROVED', 150) ]);
+$pr->(26, 260, runs => [ 'success', 'failure' ]);
+$pr->(27, 270, runs => ['success'], comments => [ comment('me', 150, 'Ping'), comment('ed', 140, 'Which version?') ]);
+$r = run('own open PRs');
+like $r, qr/^- Your open PRs: 7, perhaps your turn: 3$/m, 'counted, though nothing has happened to them';
+like $line->($r, 21), qr/ \(opened [^)]*\) — no answer yet, CI passed$/, 'waiting';
+like $line->($r, 22), qr/\*\*CI failed:\*\* \[ci\]\(https:\/\/example\.org\/run22\)$/, 'CI failed';
+like $line->($r, 23), qr/last answer: ed [^,]*, CI waits for the approval of a maintainer$/, 'own answer after it, and a bot, are not a turn';
+like $line->($r, 24), qr/\*\*conflicts with .*\*\*, last answer: ed .*, no CI run$/, 'conflict';
+like $line->($r, 25), qr/approved by ed, CI has not ended$/, 'the last verdict of a reviewer counts';
+like $line->($r, 26), qr/CI passed$/, 'and the latest run';
+is join(' ', part($r, 'Your open PRs') =~ /PR (\d+)\]/g), '27 24 22 26 25 23 21', 'what may wait for the user first, then the oldest';
+$db{fail} = { "$api/repos/Far/away/pulls/21" => { status => 500, message => 'boom' } };
+@{ $db{items} } = grep { $_->{number} != 26 } @{ $db{items} };
+$r = run('an open PR that cannot be read');
+like $line->($r, 21), qr/details could not be read$/, 'is still listed';
+like $line->($r, 22), qr/CI failed/, 'and so are the others';
+like part($r, 'Not read'), qr/Open PRs by me: HTTP 500 boom/, 'and it is named';
+unlike $r, qr/PR 26\]/, 'one that is no longer open is gone';
+delete $db{fail};
+
+# CI that ends after the push was reported, and failures that were repaired
+my $runs = $db{paths}{"$api/repos/Org/A/actions/runs"}{workflow_runs};
+my $ci = sub { unshift @$runs, { id => $_[0], name => 'ci', head_branch => 'main', status => $_[1] ? 'completed' : 'in_progress', conclusion => $_[1], display_title => "Run $_[0]", html_url => "u$_[0]" } };
+$db{paths}{"$api/orgs/Org/repos"}[0]{pushed_at} = ago(0.5);
+$ci->(4, undef);
+$r = run('CI is running');
+unlike $r, qr/CI failed: |CI failures/, 'no failure yet';
+@{ $runs->[0] }{qw(status conclusion)} = qw(completed failure);
+$r = run('CI failed after the push was reported');
+like part($r, '[Org/A]'), qr/\A\n- CI failed: \[ci: Run 4\]\(u4\) \(main\)\n\z/, 'is reported though there was no other push';
+$r = run('CI failure once');
+like $r, qr/repositories pushed to: 0$/m, 'and only once';
+$db{paths}{"$api/orgs/Org/repos"}[0]{pushed_at} = ago(0.4);
+$ci->(5, 'failure'); $ci->(6, 'success'); $ci->(7, undef);
+$r = run('CI repaired');
+like $r, qr/^- CI failures before a later run: \[1\]\(u5\) \(the latest run that ended passed\)$/m, 'a failure that was repaired is counted';
+unlike $r, qr/CI failed: /, 'but not as the state';
+$db{paths}{"$api/orgs/Org/repos"}[0]{pushed_at} = ago(0.3);
+$runs->[0]{conclusion} = 'failure'; $runs->[0]{status} = 'completed'; $ci->(8, undef);
+$r = run('a newer run is going');
+like $r, qr/CI failed: \[ci: Run 7\]/, 'does not hide the failure before it';
+
 # Paging
 $db{page_size} = 2;
 $db{items}[0]{updated_at} = ago(0);

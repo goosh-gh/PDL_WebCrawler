@@ -4,6 +4,7 @@
 
 - GitHub issues and pull requests, with their comments, reviews, edited texts and checkboxes
 - GitHub Discussions, down to the replies
+- your own open pull requests, wherever they are: answers, reviews, conflicts and CI
 - pushes: commits, tags and failed CI runs
 - new releases on CPAN
 - new lines on ordinary web pages, such as a mailing list archive
@@ -11,6 +12,10 @@
 It also finds your name where it is written without an `@`, for which GitHub sends no notification.
 
 The report begins with what mentions you, then what you take part in, then your keywords, then the rest. It says whether you have answered since, and ends with a table of the open items where somebody else wrote last. The quoted text is an excerpt, not a summary: requests ("please", "could you") and paragraphs with your name are kept first.
+
+Your open pull requests are listed at every run until they are merged or closed, also when nothing has happened. Those that may be waiting for you come first: CI failed, there is a conflict, or somebody else wrote last.
+
+Of the CI of a repository, the latest run that has ended is what counts. Failures before it are only counted, with links. A push whose CI had not ended is looked at again the next time.
 
 A place that could not be read is named at the top of the report, and is read again from the same point the next time.
 
@@ -37,7 +42,7 @@ The first run goes back 3 days. A web page is only recorded at the first run, an
 
 ## GitHub token
 
-Without a token, GitHub answers 60 requests per hour, Discussions cannot be read, and pushes are only named. With one, a run over the 100 or so repositories of [PDLPorters](https://github.com/PDLPorters) took about 210 requests.
+Without a token, GitHub answers 60 requests per hour, Discussions cannot be read, and pushes and your open pull requests are only named. With one, a run over the 100 or so repositories of [PDLPorters](https://github.com/PDLPorters) took about 210 requests.
 
 A [fine-grained token](https://github.com/settings/personal-access-tokens/new) with access to "Public repositories" and no further permission is enough. The script reads it from the environment variable `GITHUB_TOKEN`, or from `~/.pdl_web_crawler/token`:
 
@@ -53,6 +58,7 @@ Everything personal is outside this repository, in `~/.pdl_web_crawler/`: `confi
 
 - IRC is not read.
 - GitHub is found through its search, which the script asks for one day more than needed, because new items can appear there late.
+- Only CI by GitHub Actions is seen.
 - Of a comment in Discussions, the first 100 replies are read.
 - Web pages are compared line by line as text. Pages that need JavaScript or a login are not read.
 

@@ -23,7 +23,7 @@ use JSON::PP ();
 use POSIX qw(strftime);
 use Time::Local qw(timegm);
 
-our $VERSION = '0.01';
+our $VERSION = '0.02';
 our (%JA, @item_errors);
 my $API  = 'https://api.github.com';
 my $CPAN = 'https://fastapi.metacpan.org/v1';
@@ -69,7 +69,7 @@ my $first_days = $cfg->{first_run_days} // 3;
 my $forced = defined $opt{since} ? since_arg($opt{since}) : undef;
 my $tmp = File::Temp->newdir;
 my ($requests, @problems, @notes, %done, %involved, %rate, %visited) = (0);
-my (@events, @unanswered, @minor, @repo_events, @cpan_events, @cpan_now, @page_events);
+my (@events, @open_prs, @unanswered, @minor, @repo_events, @cpan_events, @cpan_now, @page_events);
 
 run_github();
 run_cpan($cfg->{cpan}) if $cfg->{cpan};
@@ -93,6 +93,7 @@ sub run_github {
   # What concerns the user comes first, so that it is read even if GitHub's limit is reached later.
   for my $login (@{ $gh->{self} // [] }) {
     source("involves:$login", T('GitHub issues and PRs that involve %s', $login), sub { search_items("involves:$login", $_[0], 1) });
+    source("open-prs:$login", T('Open PRs by %s', $login), sub { open_prs($login) });
   }
   for my $name (@{ $gh->{search_names} // [] }) {
     source("text:$name", T('GitHub issues and PRs that contain "%s"', $name), sub { search_items(qq("$name"), $_[0]) });
@@ -170,6 +171,47 @@ sub unanswered {
         author => $_->{user}, created => $_->{created_at} } }
       grep { !is_self($_->{user}) && !is_ignored($_->{user}) } @{ $d->{items} };
   }
+}
+
+# The user's own open PRs, wherever they are.  Listed at every run, until they are merged or closed.
+sub open_prs {
+  my ($login) = @_;
+  my $d = github('/search/issues?per_page=100&sort=created&order=asc&q=' . uri("author:$login is:pull-request is:open"));
+  my @errors;
+  for my $it (@{ $d->{items} }) {
+    (my $repo = $it->{repository_url}) =~ s{.*/repos/}{};
+    my $pr = { repo => $repo, number => $it->{number}, kind => 'PR', title => $it->{title}, url => $it->{html_url}, created => $it->{created_at} };
+    push @open_prs, $pr;
+    # Without a token GitHub answers 60 requests per hour, so only name the PR.
+    next if !$token or eval { open_pr_details($pr, $it); 1 };
+    die $@ if ref $@;
+    $pr->{unread} = 1;    # it is still listed
+    push @errors, $@ =~ s/\s+\z//r;
+  }
+  push @errors, T('the search result is incomplete (timeout at GitHub)') if $d->{incomplete_results};
+  push @errors, T('only the first 100 of %s are listed', $d->{total_count}) if $d->{total_count} > @{ $d->{items} };
+  die join('; ', uniq(@errors)), "\n" if @errors;
+}
+
+sub open_pr_details {
+  my ($pr, $it) = @_;
+  my $at = "/repos/$pr->{repo}";
+  my $d = github("$at/pulls/$pr->{number}");
+  my @c = $it->{comments} ? github_all("$at/issues/$pr->{number}/comments?per_page=100") : ();
+  push @c, github_all("$at/pulls/$pr->{number}/comments?per_page=100");
+  my @reviews = grep { $_->{submitted_at} } github_all("$at/pulls/$pr->{number}/reviews?per_page=100");
+  push @c, map { +{ user => $_->{user}, created_at => $_->{submitted_at}, approval => $_->{state} eq 'APPROVED' && !length($_->{body} // '') } } @reviews;
+  @c = sort { $a->{created_at} cmp $b->{created_at} } grep { !is_ignored($_->{user}) } @c;
+  my ($other) = grep { !is_self($_->{user}) } reverse @c;
+  my %verdict = map { login($_->{user}) => $_->{state} } grep { $_->{state} =~ /^(?:APPROVED|CHANGES_REQUESTED|DISMISSED)$/ && !is_self($_->{user}) } @reviews;
+  my $runs = github("$at/actions/runs?per_page=100&head_sha=$d->{head}{sha}")->{workflow_runs};
+  my %seen;
+  $pr->{ci}       = [ grep { !$seen{ join "\0", $_->{name}, $_->{event} // '' }++ } @$runs ];    # the latest run comes first
+  $pr->{draft}    = $d->{draft};
+  $pr->{conflict} = ($d->{mergeable_state} // '') eq 'dirty';
+  $pr->{verdict}  = \%verdict;
+  $pr->{other}    = $other;
+  $pr->{my_turn}  = 1 if $pr->{conflict} or $other && !is_self($c[-1]{user}) && !$c[-1]{approval} or grep { ci_failed($_) } @{ $pr->{ci} };
 }
 
 sub repo_items {
@@ -339,7 +381,10 @@ sub pushes {
     my $name = $r->{full_name};
     my $old = $state->{repos}{$name};
     my $pushed = $r->{pushed_at} or next;
-    next if epoch($pushed) < $from or $old && $old->{pushed} eq $pushed && !defined $forced;
+    # Look again at a push whose CI had not ended the last time, but not for ever
+    my $ci_open = $old && $old->{ci_open} && !defined $forced && $now - epoch($pushed) < 7 * 86400;
+    my $same = $old && $old->{pushed} eq $pushed && !defined $forced;
+    next if !$ci_open and epoch($pushed) < $from || $same;
     my $was = $old // {};
     my $e = { repo => $name, url => $r->{html_url}, pushed => $pushed, new => epoch($r->{created_at}) >= $from && (!$old || defined $forced) };
     my %rec = (pushed => $pushed, shas => $was->{shas} // [], tags => $was->{tags}, runs => $was->{runs} // []);
@@ -358,18 +403,26 @@ sub pushes {
       $e->{tags} = [ map { $_->{name} } grep { $rec{tags} && !defined $forced ? !$known{ $_->{name} } : $in{ $_->{commit}{sha} } } @tags ];
       my %run = map { $_ => 1 } @{ $rec{runs} };
       my $runs = github("/repos/$name/actions/runs?per_page=100&created=" . uri('>=' . iso($since)))->{workflow_runs};
-      my %seen;    # of each workflow and branch only the latest run counts, and the latest comes first
-      my @fail = grep { ($_->{conclusion} // '') =~ /^(?:failure|timed_out|startup_failure)$/ && (defined $forced || !$run{ $_->{id} }) }
-        grep { !$seen{"$_->{name}\0" . ($_->{head_branch} // '')}++ } @$runs;
+      my (%seen, @fail, @earlier);
+      # Of each workflow and branch the latest run that has ended tells the state.  The latest comes first.
+      for my $run (grep { ci_failed($_) || ($_->{conclusion} // '') eq 'success' } @$runs) {
+        my $is_latest = !$seen{"$run->{name}\0" . ($run->{head_branch} // '')}++;
+        push @{ $is_latest ? \@fail : \@earlier }, $run if ci_failed($run) and defined $forced || !$run{ $run->{id} };
+      }
       $e->{ci} = [ map { +{ name => $_->{name}, branch => $_->{head_branch}, title => $_->{display_title}, url => $_->{html_url} } } @fail ];
+      $e->{ci_earlier} = [ map { $_->{html_url} } @earlier ];
+      $rec{ci_open} = 1 if grep { ($_->{status} // 'completed') ne 'completed' } @$runs;
       $rec{shas} = [ head(300, uniq((map { $_->{sha} } @all), @{ $rec{shas} })) ];
       $rec{tags} = [ uniq((map { $_->{name} } @tags), @{ $rec{tags} // [] }) ];
-      $rec{runs} = [ head(100, uniq((map { $_->{id} } @fail), @{ $rec{runs} })) ];
+      $rec{runs} = [ head(100, uniq((map { $_->{id} } @fail, @earlier), @{ $rec{runs} })) ];
+      $e->{ci_only} = $same;
     }
-    push @repo_events, $e;
+    push @repo_events, $e unless $same and !$e->{commits} || !(map { @{ $e->{$_} } } qw(commits tags ci ci_earlier));
     $state->{repos}{$name} = \%rec;
   }
 }
+
+sub ci_failed { my ($run) = @_; return ($run->{conclusion} // '') =~ /^(?:failure|timed_out|startup_failure)$/ }
 
 sub github { return github_request($API . $_[0])->{data} }
 
@@ -541,6 +594,8 @@ sub report {
     $o .= "\n" . T('None') . "\n" unless @e;
     $o .= event_md($_, $s <= 2 ? 700 : 350) for @e;
   }
+  $o .= "\n## " . T('Your open PRs') . paren(scalar @open_prs) . "\n\n" . join('', map { open_pr_md($_) }
+    sort { ($b->{my_turn} // 0) <=> ($a->{my_turn} // 0) || $a->{created} cmp $b->{created} } @open_prs) if @open_prs;
   $o .= "\n## " . T('Not answered yet in your repositories') . paren(scalar @unanswered) . "\n\n"
     . join('', map { '- ' . link_md($_) . paren(login($_->{author}) . comma() . when_($_->{created})) . "\n" } @unanswered) if @unanswered;
 
@@ -573,18 +628,43 @@ sub report {
   return $o;
 }
 
+sub open_pr_md {
+  my ($pr) = @_;
+  my @s;
+  push @s, T('draft') if $pr->{draft};
+  if ($pr->{ci}) {    # the details were read
+    push @s, '**' . T('conflicts with the branch it is for') . '**' if $pr->{conflict};
+    my $c = $pr->{other};
+    push @s, $c ? T('last answer: %s', login($c->{user}) . ' ' . when_($c->{created_at})) : T('no answer yet');
+    my $v = $pr->{verdict};
+    push @s, T('approved by %s', join ', ', @$_) for grep { @$_ } [ grep { $v->{$_} eq 'APPROVED' } sort keys %$v ];
+    push @s, '**' . T('changes requested by %s', join ', ', @$_) . '**' for grep { @$_ } [ grep { $v->{$_} eq 'CHANGES_REQUESTED' } sort keys %$v ];
+    my @ci = @{ $pr->{ci} };
+    my @fail = grep { ci_failed($_) } @ci;
+    push @s, '**' . T('CI failed:') . '** ' . join(', ', map { '[' . md($_->{name}) . "]($_->{html_url})" } @fail) if @fail;
+    push @s, T('CI waits for the approval of a maintainer') if grep { ($_->{conclusion} // '') eq 'action_required' } @ci;
+    push @s, T('CI has not ended') if grep { ($_->{status} // 'completed') ne 'completed' } @ci;
+    push @s, !@ci ? T('no CI run') : (grep { ($_->{conclusion} // '') !~ /^(?:success|skipped|neutral)$/ } @ci) ? T('CI did not pass') : T('CI passed')
+      if !@ci or !grep { ci_failed($_) || ($_->{conclusion} // '') eq 'action_required' || ($_->{status} // 'completed') ne 'completed' } @ci;
+  }
+  push @s, T('details could not be read') if $pr->{unread};
+  return '- ' . link_md($pr) . paren(T('opened %s', when_($pr->{created}))) . (@s ? ' — ' . join(comma(), @s) : '') . "\n";
+}
+
 sub pushes_md {
   my $o = "\n## " . T('Pushes') . paren(T('repositories: %s', scalar @repo_events)) . "\n";
   my (@full, @side, @plain);
-  push @{ !$_->{commits} ? \@plain : @{ $_->{commits} } || @{ $_->{tags} } || @{ $_->{ci} } || $_->{new} ? \@full : \@side }, $_ for @repo_events;
+  push @{ !$_->{commits} ? \@plain : @{ $_->{commits} } || @{ $_->{tags} } || @{ $_->{ci} } || @{ $_->{ci_earlier} } || $_->{new} ? \@full : \@side }, $_ for @repo_events;
   for my $e (sort { $b->{pushed} cmp $a->{pushed} } @full) {
     my @c = @{ $e->{commits} };
     $o .= "\n### [$e->{repo}]($e->{url})" . ($e->{new} ? ' **' . T('new repository') . '**' : '') . "\n\n";
     $o .= '- ' . T('Tags:') . ' ' . join(', ', @{ $e->{tags} }) . "\n" if @{ $e->{tags} };
     $o .= '- ' . T('CI failed:') . ' [' . md("$_->{name}: $_->{title}") . "]($_->{url})" . paren($_->{branch} // '?') . "\n" for @{ $e->{ci} };
+    $o .= '- ' . T('CI failures before a later run: %s', join ', ', map { "[$_]($e->{ci_earlier}[$_ - 1])" } 1 .. @{ $e->{ci_earlier} })
+      . (@{ $e->{ci} } ? '' : paren(T('the latest run that ended passed'))) . "\n" if @{ $e->{ci_earlier} };
     $o .= "- [$_->{sha}]($_->{url}) " . md(clip($_->{title}, 110)) . paren($_->{author}) . "\n" for head(8, @c);
     $o .= '- ' . T('more commits: %s', @c - 8) . "\n" if @c > 8;
-    $o .= '- ' . T('no new commit on the default branch') . "\n" unless @c;
+    $o .= '- ' . T('no new commit on the default branch') . "\n" unless @c or $e->{ci_only};
   }
   my $line = sub { join comma(), map { "[$_->{repo}]($_->{url})" . paren(when_($_->{pushed})) . ($_->{new} ? '**' . T('new') . '**' : '') } @_ };
   $o .= "\n" . T('Pushes without a new commit on the default branch (a tag or another branch), %s:', scalar @side) . ' ' . $line->(@side) . "\n" if @side;
@@ -595,10 +675,12 @@ sub pushes_md {
 sub summary {
   my @n = map { my $s = $_; scalar grep { $_->{section} == $s } @events } 1 .. 4;
   my $pages = grep { is_named_page($_) } @page_events;
+  my $turn = grep { $_->{my_turn} } @open_prs;
   return join '', map { "- $_\n" }
     T('Your name is mentioned') . ": $n[0]" . ($pages ? comma() . T('and on pages: %s', $pages) : ''),
     T('News where you take part') . ": $n[1]",
     T('News with one of your keywords') . ": $n[2]" . comma() . T('other news') . ": $n[3]" . comma() . T('small updates') . ': ' . @minor,
+    T('Your open PRs') . ': ' . @open_prs . ($turn ? comma() . T('perhaps your turn: %s', $turn) : ''),
     T('Not answered yet in your repositories') . ': ' . @unanswered,
     T('Changed pages') . ': ' . @page_events . comma() . T('new CPAN releases') . ': ' . @cpan_events . comma() . T('repositories pushed to') . ': ' . @repo_events,
     T('Not read') . ': ' . @problems . ($token ? '' : paren(T('and no Discussions, because there is no token'))) . comma() . T('requests') . ": $requests";
@@ -756,7 +838,7 @@ sub prune_state {
 sub list_places {
   my $p = sub { my ($t, @l) = @_; say "\n$t"; say "  $_" for @l ? @l : T('None') };
   say T('Configuration: %s', $opt{config});
-  $p->(T('Issues and PRs anywhere on GitHub that involve'), @{ $gh->{self} // [] });
+  $p->(T('Issues and PRs anywhere on GitHub that involve (your open PRs at every run)'), @{ $gh->{self} // [] });
   $p->(T('Issues and PRs anywhere on GitHub that contain, with or without @'), @{ $gh->{search_names} // [] });
   $p->(T('All issues, PRs and Discussions of these organisations'), map { "https://github.com/$_" } @{ $gh->{orgs} // [] });
   $p->(T('Issues and PRs in the repositories of (unanswered ones at every run)'), map { "https://github.com/$_" } @{ $gh->{users} // [] });
@@ -859,6 +941,25 @@ BEGIN {
     'Other news' => 'ほかの動き',
     'other news' => 'ほか',
     'None' => 'なし',
+    'Open PRs by %s' => '%s が出して、まだ開いている PR',
+    'only the first 100 of %s are listed' => '%s 件のうち、はじめの 100 件だけ載せました',
+    'Your open PRs' => '自分が出して、まだ開いている PR',
+    'perhaps your turn: %s' => '自分の番かもしれないもの %s',
+    'draft' => '下書き',
+    'conflicts with the branch it is for' => '相手のブランチと衝突している',
+    'last answer: %s' => '最後の返事 %s',
+    'no answer yet' => '返事なし',
+    'approved by %s' => '%s が承認',
+    'changes requested by %s' => '%s が直しを依頼',
+    'CI waits for the approval of a maintainer' => 'CI は相手の許可待ち',
+    'CI has not ended' => 'CI は実行中',
+    'no CI run' => 'CI なし',
+    'CI passed' => 'CI 成功',
+    'CI did not pass' => 'CI は成功していない(取り消しなど)',
+    'details could not be read' => '詳しい状態は読めず',
+    'opened %s' => '%s に提出',
+    'CI failures before a later run: %s' => 'CI の途中の失敗: %s',
+    'the latest run that ended passed' => 'その後、成功',
     'Not answered yet in your repositories' => '自分のリポジトリで、まだ返事の無いもの',
     'Changed pages' => 'ページの変化',
     'your name' => '名前あり',
@@ -903,7 +1004,7 @@ BEGIN {
     '(deleted user)' => '(消えた利用者)',
     "--since takes a number of days or YYYY-MM-DD\n" => "--since は日数か YYYY-MM-DD で書いてください\n",
     'Configuration: %s' => '設定: %s',
-    'Issues and PRs anywhere on GitHub that involve' => '自分が関わった issue・PR(GitHub 全体)',
+    'Issues and PRs anywhere on GitHub that involve (your open PRs at every run)' => '自分が関わった issue・PR(GitHub 全体)(自分の開いている PR は毎回)',
     'Issues and PRs anywhere on GitHub that contain, with or without @' => '名前が書かれた issue・PR(GitHub 全体、@ の有無を問わない)',
     'All issues, PRs and Discussions of these organisations' => '組織の issue・PR・Discussions の全部',
     'Issues and PRs in the repositories of (unanswered ones at every run)' => 'リポジトリの持ち主ごとの issue・PR(返事の無いものは毎回出す)',

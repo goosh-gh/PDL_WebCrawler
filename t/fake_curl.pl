@@ -31,6 +31,7 @@ elsif ($path =~ m{/search/issues$}) {
   @i = grep { $_->{updated_at} ge $from } @i if $from;
   @i = grep { !$_->{comments} } @i if $plain =~ /comments:0/;
   @i = grep { my $i = $_; $scope =~ /^(?:org|user):(.*)/ ? $i->{repository_url} =~ m{/repos/\Q$1\E/}i
+      : $scope =~ /^author:(.*)/ ? $i->{user}{login} eq $1 && $i->{state} eq 'open'
       : $scope =~ /^involves:(.*)/ ? grep { $_ eq $1 } @{ $i->{x_involves} // [] } : 0 } @i;
   $data = { total_count => scalar @i, incomplete_results => JSON::PP::false, items => \@i };
 }
@@ -41,6 +42,7 @@ elsif ($path =~ m{/graphql$}) {
     : { data => { node => { comments => { %page, nodes => $db->{discussion_comments}{ $r->{variables}{id} } } } } };
 }
 elsif ($path =~ m{/release/_search$}) { $data = { hits => { hits => [ map { +{ _source => $_ } } @{ $db->{cpan} } ] } } }
+elsif ($q{head_sha}) { $data = { workflow_runs => $db->{runs}{ $q{head_sha} } // [] } }
 elsif (exists $db->{paths}{$path}) {
   $data = $db->{paths}{$path};
   if (ref $data eq 'ARRAY') {
