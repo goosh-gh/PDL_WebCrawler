@@ -15,7 +15,7 @@ The report begins with what mentions you, then what you take part in, then your 
 
 Your open pull requests are listed at every run until they are merged or closed, also when nothing has happened. Those that may be waiting for you come first: CI failed, there is a conflict, or somebody else wrote last.
 
-Of the CI of a repository, the latest run that has ended is what counts. Failures before it are only counted, with links. A push whose CI had not ended is looked at again the next time.
+Of the CI of a repository, the latest run that has ended is what counts. Failures before it are given as links under the name of the workflow, with a note if it has passed since. A push whose CI had not ended is looked at again the next time.
 
 A place that could not be read is named at the top of the report, and is read again from the same point the next time.
 

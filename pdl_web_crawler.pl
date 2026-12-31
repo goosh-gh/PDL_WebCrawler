@@ -23,7 +23,7 @@ use JSON::PP ();
 use POSIX qw(strftime);
 use Time::Local qw(timegm);
 
-our $VERSION = '0.02';
+our $VERSION = '0.03';
 our (%JA, @item_errors);
 my $API  = 'https://api.github.com';
 my $CPAN = 'https://fastapi.metacpan.org/v1';
@@ -211,6 +211,7 @@ sub open_pr_details {
   $pr->{conflict} = ($d->{mergeable_state} // '') eq 'dirty';
   $pr->{verdict}  = \%verdict;
   $pr->{other}    = $other;
+  $pr->{answered} = $c[-1]{created_at} if $other && is_self($c[-1]{user});
   $pr->{my_turn}  = 1 if $pr->{conflict} or $other && !is_self($c[-1]{user}) && !$c[-1]{approval} or grep { ci_failed($_) } @{ $pr->{ci} };
 }
 
@@ -403,14 +404,15 @@ sub pushes {
       $e->{tags} = [ map { $_->{name} } grep { $rec{tags} && !defined $forced ? !$known{ $_->{name} } : $in{ $_->{commit}{sha} } } @tags ];
       my %run = map { $_ => 1 } @{ $rec{runs} };
       my $runs = github("/repos/$name/actions/runs?per_page=100&created=" . uri('>=' . iso($since)))->{workflow_runs};
-      my (%seen, @fail, @earlier);
+      my (%latest, @fail, @earlier);
       # Of each workflow and branch the latest run that has ended tells the state.  The latest comes first.
       for my $run (grep { ci_failed($_) || ($_->{conclusion} // '') eq 'success' } @$runs) {
-        my $is_latest = !$seen{"$run->{name}\0" . ($run->{head_branch} // '')}++;
-        push @{ $is_latest ? \@fail : \@earlier }, $run if ci_failed($run) and defined $forced || !$run{ $run->{id} };
+        my $latest = $latest{"$run->{name}\0" . ($run->{head_branch} // '')} //= $run;
+        $run->{repaired} = !ci_failed($latest);
+        push @{ $latest == $run ? \@fail : \@earlier }, $run if ci_failed($run) and defined $forced || !$run{ $run->{id} };
       }
       $e->{ci} = [ map { +{ name => $_->{name}, branch => $_->{head_branch}, title => $_->{display_title}, url => $_->{html_url} } } @fail ];
-      $e->{ci_earlier} = [ map { $_->{html_url} } @earlier ];
+      $e->{ci_earlier} = [ map { +{ name => $_->{name}, branch => $_->{head_branch}, url => $_->{html_url}, repaired => $_->{repaired} } } @earlier ];
       $rec{ci_open} = 1 if grep { ($_->{status} // 'completed') ne 'completed' } @$runs;
       $rec{shas} = [ head(300, uniq((map { $_->{sha} } @all), @{ $rec{shas} })) ];
       $rec{tags} = [ uniq((map { $_->{name} } @tags), @{ $rec{tags} // [] }) ];
@@ -636,6 +638,7 @@ sub open_pr_md {
     push @s, '**' . T('conflicts with the branch it is for') . '**' if $pr->{conflict};
     my $c = $pr->{other};
     push @s, $c ? T('last answer: %s', login($c->{user}) . ' ' . when_($c->{created_at})) : T('no answer yet');
+    push @s, T('You answered at %s', when_($pr->{answered})) if $pr->{answered};
     my $v = $pr->{verdict};
     push @s, T('approved by %s', join ', ', @$_) for grep { @$_ } [ grep { $v->{$_} eq 'APPROVED' } sort keys %$v ];
     push @s, '**' . T('changes requested by %s', join ', ', @$_) . '**' for grep { @$_ } [ grep { $v->{$_} eq 'CHANGES_REQUESTED' } sort keys %$v ];
@@ -660,8 +663,13 @@ sub pushes_md {
     $o .= "\n### [$e->{repo}]($e->{url})" . ($e->{new} ? ' **' . T('new repository') . '**' : '') . "\n\n";
     $o .= '- ' . T('Tags:') . ' ' . join(', ', @{ $e->{tags} }) . "\n" if @{ $e->{tags} };
     $o .= '- ' . T('CI failed:') . ' [' . md("$_->{name}: $_->{title}") . "]($_->{url})" . paren($_->{branch} // '?') . "\n" for @{ $e->{ci} };
-    $o .= '- ' . T('CI failures before a later run: %s', join ', ', map { "[$_]($e->{ci_earlier}[$_ - 1])" } 1 .. @{ $e->{ci_earlier} })
-      . (@{ $e->{ci} } ? '' : paren(T('the latest run that ended passed'))) . "\n" if @{ $e->{ci_earlier} };
+    my %earlier;
+    push @{ $earlier{ "$_->{name}\0" . ($_->{branch} // '?') } }, $_ for @{ $e->{ci_earlier} };
+    for my $k (sort keys %earlier) {
+      my @f = @{ $earlier{$k} };
+      $o .= '- ' . T('CI failures before a later run:') . ' ' . md($f[0]{name}) . ' ' . join(', ', map { "[$_]($f[$_ - 1]{url})" } 1 .. @f)
+        . paren(($f[0]{branch} // '?') . ($f[0]{repaired} ? comma() . T('passed since') : '')) . "\n";
+    }
     $o .= "- [$_->{sha}]($_->{url}) " . md(clip($_->{title}, 110)) . paren($_->{author}) . "\n" for head(8, @c);
     $o .= '- ' . T('more commits: %s', @c - 8) . "\n" if @c > 8;
     $o .= '- ' . T('no new commit on the default branch') . "\n" unless @c or $e->{ci_only};
@@ -958,8 +966,8 @@ BEGIN {
     'CI did not pass' => 'CI は成功していない(取り消しなど)',
     'details could not be read' => '詳しい状態は読めず',
     'opened %s' => '%s に提出',
-    'CI failures before a later run: %s' => 'CI の途中の失敗: %s',
-    'the latest run that ended passed' => 'その後、成功',
+    'CI failures before a later run:' => 'CI の途中の失敗:',
+    'passed since' => 'その後、成功',
     'Not answered yet in your repositories' => '自分のリポジトリで、まだ返事の無いもの',
     'Changed pages' => 'ページの変化',
     'your name' => '名前あり',

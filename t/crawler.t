@@ -176,7 +176,7 @@ $r = run('own open PRs');
 like $r, qr/^- Your open PRs: 7, perhaps your turn: 3$/m, 'counted, though nothing has happened to them';
 like $line->($r, 21), qr/ \(opened [^)]*\) — no answer yet, CI passed$/, 'waiting';
 like $line->($r, 22), qr/\*\*CI failed:\*\* \[ci\]\(https:\/\/example\.org\/run22\)$/, 'CI failed';
-like $line->($r, 23), qr/last answer: ed [^,]*, CI waits for the approval of a maintainer$/, 'own answer after it, and a bot, are not a turn';
+like $line->($r, 23), qr/last answer: ed [^,]*, You answered at [^,]*, CI waits for the approval of a maintainer$/, 'own answer after it, and a bot, are not a turn';
 like $line->($r, 24), qr/\*\*conflicts with .*\*\*, last answer: ed .*, no CI run$/, 'conflict';
 like $line->($r, 25), qr/approved by ed, CI has not ended$/, 'the last verdict of a reviewer counts';
 like $line->($r, 26), qr/CI passed$/, 'and the latest run';
@@ -205,12 +205,19 @@ like $r, qr/repositories pushed to: 0$/m, 'and only once';
 $db{paths}{"$api/orgs/Org/repos"}[0]{pushed_at} = ago(0.4);
 $ci->(5, 'failure'); $ci->(6, 'success'); $ci->(7, undef);
 $r = run('CI repaired');
-like $r, qr/^- CI failures before a later run: \[1\]\(u5\) \(the latest run that ended passed\)$/m, 'a failure that was repaired is counted';
+like $r, qr/^- CI failures before a later run: ci \[1\]\(u5\) \(main, passed since\)$/m, 'a failure that was repaired is named';
 unlike $r, qr/CI failed: /, 'but not as the state';
 $db{paths}{"$api/orgs/Org/repos"}[0]{pushed_at} = ago(0.3);
 $runs->[0]{conclusion} = 'failure'; $runs->[0]{status} = 'completed'; $ci->(8, undef);
 $r = run('a newer run is going');
 like $r, qr/CI failed: \[ci: Run 7\]/, 'does not hide the failure before it';
+$db{paths}{"$api/orgs/Org/repos"}[0]{pushed_at} = ago(0.2);
+$runs->[0]{conclusion} = 'success'; $runs->[0]{status} = 'completed'; $ci->(9, 'failure'); $ci->(10, 'failure');
+$ci->(@$_[0, 1]), $runs->[0]{name} = 'Windows' for [ 11, 'failure' ], [ 12, 'failure' ], [ 13, 'success' ];
+$r = run('two workflows');
+like $r, qr/^- CI failures before a later run: Windows \[1\]\(u12\), \[2\]\(u11\) \(main, passed since\)\n- CI failures before a later run: ci \[1\]\(u9\) \(main\)$/m,
+  'each workflow by itself: one passed since, one still fails';
+like $r, qr/CI failed: \[ci: Run 10\]/, 'and its latest run is the state';
 
 # Paging
 $db{page_size} = 2;
