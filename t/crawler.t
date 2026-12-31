@@ -218,6 +218,12 @@ $r = run('two workflows');
 like $r, qr/^- CI failures before a later run: Windows \[1\]\(u12\), \[2\]\(u11\) \(main, passed since\)\n- CI failures before a later run: ci \[1\]\(u9\) \(main\)$/m,
   'each workflow by itself: one passed since, one still fails';
 like $r, qr/CI failed: \[ci: Run 10\]/, 'and its latest run is the state';
+$db{paths}{"$api/orgs/Org/repos"}[0]{pushed_at} = ago(0.1);
+$ci->($_, $_ == 14 ? 'failure' : 'success') for 14 .. 20;
+$db{runs_per_page} = 3;
+$r = run('more CI runs than one page');
+like $r, qr/^- CI failures before a later run: ci \[1\]\(u14\) \(main, passed since\)$/m, 'all pages are read';
+delete $db{runs_per_page};
 
 # Paging
 $db{page_size} = 2;

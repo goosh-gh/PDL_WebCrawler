@@ -403,7 +403,7 @@ sub pushes {
       my %in = map { $_->{sha} => 1 } @c;
       $e->{tags} = [ map { $_->{name} } grep { $rec{tags} && !defined $forced ? !$known{ $_->{name} } : $in{ $_->{commit}{sha} } } @tags ];
       my %run = map { $_ => 1 } @{ $rec{runs} };
-      my $runs = github("/repos/$name/actions/runs?per_page=100&created=" . uri('>=' . iso($since)))->{workflow_runs};
+      my $runs = ci_runs($name, $since);
       my (%latest, @fail, @earlier);
       # Of each workflow and branch the latest run that has ended tells the state.  The latest comes first.
       for my $run (grep { ci_failed($_) || ($_->{conclusion} // '') eq 'success' } @$runs) {
@@ -422,6 +422,21 @@ sub pushes {
     push @repo_events, $e unless $same and !$e->{commits} || !(map { @{ $e->{$_} } } qw(commits tags ci ci_earlier));
     $state->{repos}{$name} = \%rec;
   }
+}
+
+# The CI runs since a time, the latest first.  A busy day has more than one page of them.
+sub ci_runs {
+  my ($name, $since) = @_;
+  my $path = "/repos/$name/actions/runs?per_page=100&created=" . uri('>=' . iso($since));
+  my (@runs, %seen);
+  for my $page (1 .. 10) {
+    my $d = github("$path&page=$page");
+    my @r = @{ $d->{workflow_runs} };
+    push @runs, grep { !$seen{ $_->{id} }++ } @r;    # a run that began meanwhile moves the others to the next page
+    return \@runs if !@r or @runs >= $d->{total_count};
+  }
+  push @notes, T('%s has more than 1000 CI runs in this time; only the latest were read.', $name);
+  return \@runs;
 }
 
 sub ci_failed { my ($run) = @_; return ($run->{conclusion} // '') =~ /^(?:failure|timed_out|startup_failure)$/ }
@@ -920,6 +935,7 @@ BEGIN {
     'comment on the code' => 'コードへのコメント',
     'comment' => 'コメント',
     'written %s' => '元は %s',
+    '%s has more than 1000 CI runs in this time; only the latest were read.' => '%s の CI は、この期間に 1000 回を超えるので、新しいものだけを見ました。',
     '%s is long; only the first %s pages were read.' => '%s は長すぎるので、%s ページ目までしか見ていません。',
     'the address of the next page is not at GitHub' => '続きのページの宛先が GitHub ではありません',
     "GitHub's request limit is reached (until %s)" => 'GitHub の問い合わせの上限に達しました(%s に戻る)',

@@ -45,6 +45,10 @@ elsif ($path =~ m{/release/_search$}) { $data = { hits => { hits => [ map { +{ _
 elsif ($q{head_sha}) { $data = { workflow_runs => $db->{runs}{ $q{head_sha} } // [] } }
 elsif (exists $db->{paths}{$path}) {
   $data = $db->{paths}{$path};
+  if (ref $data eq 'HASH' and my $all = $data->{workflow_runs}) {
+    my ($n, $page) = ($db->{runs_per_page} // 100, $q{page} // 1);
+    $data = { total_count => scalar @$all, workflow_runs => [ grep { defined } @$all[ $n * ($page - 1) .. $n * $page - 1 ] ] };
+  }
   if (ref $data eq 'ARRAY') {
     $data = [ grep { !$q{since} || !$_->{updated_at} || $_->{updated_at} ge $q{since} } @$data ];
     if (my $n = $db->{page_size}) {
