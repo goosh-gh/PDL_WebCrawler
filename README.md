@@ -5,6 +5,7 @@
 - GitHub issues and pull requests, with their comments, reviews, edited texts and checkboxes
 - GitHub Discussions, down to the replies
 - your own open pull requests, wherever they are: answers, reviews, conflicts and CI
+- branches in your own repositories and forks that are left over from merged or closed pull requests
 - pushes: commits, tags and failed CI runs
 - new releases on CPAN
 - new lines on ordinary web pages, such as a mailing list archive
@@ -14,6 +15,8 @@ It also finds your name where it is written without an `@`, for which GitHub sen
 The report begins with what mentions you, then what you take part in, then your keywords, then the rest. It says whether you have answered since, and ends with a table of the open items where somebody else wrote last. The quoted text is an excerpt, not a summary: requests ("please", "could you") and paragraphs with your name are kept first.
 
 Your open pull requests are listed at every run until they are merged or closed, also when nothing has happened. Those that may be waiting for you come first: CI failed, there is a conflict, or somebody else wrote last.
+
+Left over branches are listed at every run too, until they are deleted, with the page of the pull request and the command that deletes the branch. The script deletes nothing itself. Those whose pull request was merged come first, then those closed without a merge, then those that have changed since and need a check. A branch is not listed if it is the default branch, if another open pull request of yours comes from it, or if it never had a pull request.
 
 Of the CI of a repository, the latest run that has ended is what counts. Failures before it are given as links under the name of the workflow, with a note if it has passed since. A push whose CI had not ended is looked at again the next time.
 
@@ -42,7 +45,7 @@ The first run goes back 3 days. A web page is only recorded at the first run, an
 
 ## GitHub token
 
-Without a token, GitHub answers 60 requests per hour, Discussions cannot be read, and pushes and your open pull requests are only named. With one, a run over the 100 or so repositories of [PDLPorters](https://github.com/PDLPorters) took about 210 requests.
+Without a token, GitHub answers 60 requests per hour, Discussions cannot be read, left over branches are not looked for, and pushes and your open pull requests are only named. With one, a run over the 100 or so repositories of [PDLPorters](https://github.com/PDLPorters) took about 210 requests. The first run also asks once for each of your closed pull requests.
 
 A [fine-grained token](https://github.com/settings/personal-access-tokens/new) with access to "Public repositories" and no further permission is enough. The script reads it from the environment variable `GITHUB_TOKEN`, or from `~/.pdl_web_crawler/token`:
 

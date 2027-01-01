@@ -23,7 +23,7 @@ use JSON::PP ();
 use POSIX qw(strftime);
 use Time::Local qw(timegm);
 
-our $VERSION = '0.03';
+our $VERSION = '0.04';
 our (%JA, @item_errors);
 my $API  = 'https://api.github.com';
 my $CPAN = 'https://fastapi.metacpan.org/v1';
@@ -63,13 +63,13 @@ flock $lock, LOCK_EX | LOCK_NB or die T("Another pdl_web_crawler.pl is running.\
 
 my $state_file = "$opt{dir}/state.json";
 my $state = -s $state_file ? JSON::PP->new->utf8->decode(slurp($state_file)) : {};
-$state->{$_} //= {} for qw(last_ok items repos cpan pages gists);
+$state->{$_} //= {} for qw(last_ok items repos cpan pages gists pr_heads);
 my $now = time;
 my $first_days = $cfg->{first_run_days} // 3;
 my $forced = defined $opt{since} ? since_arg($opt{since}) : undef;
 my $tmp = File::Temp->newdir;
 my ($requests, @problems, @notes, %done, %involved, %rate, %visited) = (0);
-my (@events, @open_prs, @unanswered, @minor, @repo_events, @cpan_events, @cpan_now, @page_events);
+my (@events, @open_prs, @branches, @unanswered, @minor, @repo_events, @cpan_events, @cpan_now, @page_events);
 
 run_github();
 run_cpan($cfg->{cpan}) if $cfg->{cpan};
@@ -89,11 +89,12 @@ exit 0;
 # ---------------------------------------------------------------- GitHub
 
 sub run_github {
-  $token or push @notes, T('Discussions were not read, because there is no GitHub token.');
+  $token or push @notes, T('Discussions were not read, because there is no GitHub token.'), T('Branches left over from closed PRs were not looked for, because there is no GitHub token.');
   # What concerns the user comes first, so that it is read even if GitHub's limit is reached later.
   for my $login (@{ $gh->{self} // [] }) {
     source("involves:$login", T('GitHub issues and PRs that involve %s', $login), sub { search_items("involves:$login", $_[0], 1) });
     source("open-prs:$login", T('Open PRs by %s', $login), sub { open_prs($login) });
+    source("branches:$login", T('Branches left over from PRs by %s', $login), sub { leftover_branches($login) }) if $token;
   }
   for my $name (@{ $gh->{search_names} // [] }) {
     source("text:$name", T('GitHub issues and PRs that contain "%s"', $name), sub { search_items(qq("$name"), $_[0]) });
@@ -197,6 +198,7 @@ sub open_pr_details {
   my ($pr, $it) = @_;
   my $at = "/repos/$pr->{repo}";
   my $d = github("$at/pulls/$pr->{number}");
+  $pr->{head} = pr_head($d);
   my @c = $it->{comments} ? github_all("$at/issues/$pr->{number}/comments?per_page=100") : ();
   push @c, github_all("$at/pulls/$pr->{number}/comments?per_page=100");
   my @reviews = grep { $_->{submitted_at} } github_all("$at/pulls/$pr->{number}/reviews?per_page=100");
@@ -213,6 +215,66 @@ sub open_pr_details {
   $pr->{other}    = $other;
   $pr->{answered} = $c[-1]{created_at} if $other && is_self($c[-1]{user});
   $pr->{my_turn}  = 1 if $pr->{conflict} or $other && !is_self($c[-1]{user}) && !$c[-1]{approval} or grep { ci_failed($_) } @{ $pr->{ci} };
+}
+
+# Branches in the user's own repositories whose PRs are all merged or closed.  Listed at every run,
+# until they are deleted.  The search starts from the PRs, so a branch that never had one is not named.
+sub leftover_branches {
+  my ($login) = @_;
+  my (@prs, $d);
+  for my $page (1 .. 10) {
+    $d = github("/search/issues?per_page=100&sort=created&order=desc&page=$page&q=" . uri("author:$login is:pull-request"));
+    die T('the search result is incomplete (timeout at GitHub)'), "\n" if $d->{incomplete_results};
+    push @prs, @{ $d->{items} };
+    last if @prs >= $d->{total_count} or !@{ $d->{items} };
+  }
+  push @notes, T('Of %s PRs by %s only the latest %s were looked at for left over branches.', $d->{total_count}, $login, scalar @prs) if $d->{total_count} > @prs;
+  my %open_head = map { lc "$_->{repo}/$_->{number}" => $_->{head} } @open_prs;
+  my (%in_use, %closed, @errors);
+  # Open PRs first: if one of them cannot be read, its branch could be taken for a left over one, so stop.
+  for my $it (sort { ($b->{state} eq 'open') <=> ($a->{state} eq 'open') } @prs) {
+    (my $repo = $it->{repository_url}) =~ s{.*/repos/}{};
+    my $key = lc "$repo/$it->{number}";
+    my $pull = sub { pr_head(github("/repos/$repo/pulls/$it->{number}")) };
+    if ($it->{state} eq 'open') {
+      my $h = $open_head{$key} // $pull->();
+      $in_use{"$h->{repo}\0$h->{branch}"} = 1 if $h->{repo};
+      next;
+    }
+    # What a closed PR was made from does not change, so it is asked only once
+    my $h = $state->{pr_heads}{$key};
+    if (!$h or $h->{closed} ne $it->{closed_at}) {
+      $h = eval { $pull->() };
+      if (!$h) { die $@ if $rate{stop}; push @errors, $@ =~ s/\s+\z//r; next }
+      $state->{pr_heads}{$key} = { %$h, closed => $it->{closed_at} };
+    }
+    next if !$h->{repo} or !$self{ lc((split m{/}, $h->{repo})[0]) } or $h->{branch} eq $h->{default};
+    push @{ $closed{ $h->{repo} }{ $h->{branch} } }, { repo => $repo, number => $it->{number}, kind => 'PR', title => $it->{title}, url => $it->{html_url},
+      sha => $h->{sha}, closed => $it->{closed_at}, merged => $it->{pull_request}{merged_at} ? 1 : 0 };
+  }
+  for my $repo (sort keys %closed) {
+    my %tip;
+    if (!eval { %tip = map { $_->{name} => $_->{commit}{sha} } github_all("/repos/$repo/branches?per_page=100"); 1 }) {
+      die $@ if $rate{stop};
+      push @errors, $@ =~ s/\s+\z//r unless $@ =~ /^HTTP 404/;    # 404: the fork itself was deleted
+      next;
+    }
+    for my $branch (sort keys %{ $closed{$repo} }) {
+      my $tip = $tip{$branch};
+      next if !$tip or $in_use{"$repo\0$branch"};
+      # Of several PRs from one branch, the one that has its present state; else the latest
+      my ($pr) = sort { ($b->{sha} eq $tip) <=> ($a->{sha} eq $tip) || $b->{merged} <=> $a->{merged} || $b->{closed} cmp $a->{closed} } @{ $closed{$repo}{$branch} };
+      push @branches, { pr => $pr, repo => $repo, branch => $branch, moved => $pr->{sha} ne $tip };
+    }
+  }
+  die join('; ', uniq(@errors)), "\n" if @errors;
+}
+
+# Where a PR comes from.  GitHub gives no repository if the fork was deleted.
+sub pr_head {
+  my ($d) = @_;
+  my $h = $d->{head};
+  return { repo => $h->{repo} && $h->{repo}{full_name}, default => $h->{repo} && $h->{repo}{default_branch}, branch => $h->{ref}, sha => $h->{sha} };
 }
 
 sub repo_items {
@@ -613,6 +675,8 @@ sub report {
   }
   $o .= "\n## " . T('Your open PRs') . paren(scalar @open_prs) . "\n\n" . join('', map { open_pr_md($_) }
     sort { ($b->{my_turn} // 0) <=> ($a->{my_turn} // 0) || $a->{created} cmp $b->{created} } @open_prs) if @open_prs;
+  $o .= "\n## " . T('Branches you can delete') . paren(scalar @branches) . "\n\n" . T('Use "Delete branch" at the end of the page of the PR, or the command.') . "\n\n"
+    . join('', map { branch_md($_) } sort { branch_rank($a) <=> branch_rank($b) } @branches) if @branches;
   $o .= "\n## " . T('Not answered yet in your repositories') . paren(scalar @unanswered) . "\n\n"
     . join('', map { '- ' . link_md($_) . paren(login($_->{author}) . comma() . when_($_->{created})) . "\n" } @unanswered) if @unanswered;
 
@@ -669,6 +733,20 @@ sub open_pr_md {
   return '- ' . link_md($pr) . paren(T('opened %s', when_($pr->{created}))) . (@s ? ' — ' . join(comma(), @s) : '') . "\n";
 }
 
+# Merged ones first, those to be checked last
+sub branch_rank { my ($left) = @_; return $left->{moved} ? 2 : $left->{pr}{merged} ? 0 : 1 }
+
+sub branch_md {
+  my ($left) = @_;
+  my $pr = $left->{pr};
+  my $what = $pr->{merged} ? T('merged') : T('closed without a merge; delete it if it is no longer needed');
+  # Branch names may contain characters that mean something in a URL or to the shell
+  my $path = join '/', map { uri($_) } split m{/}, $left->{branch};
+  $what .= comma() . '**' . T('check first: the branch has changed since the PR') . "** ([" . T('difference') . "](https://github.com/$left->{repo}/compare/$pr->{sha}...$path))" if $left->{moved};
+  my $arg = $left->{branch} =~ m{^[\w./-]+$}a ? $left->{branch} : "'" . ($left->{branch} =~ s/'/'\\''/gr) . "'";
+  return '- ' . link_md($pr) . " — $what\n  - `git push https://github.com/$left->{repo}.git --delete $arg`\n";
+}
+
 sub pushes_md {
   my $o = "\n## " . T('Pushes') . paren(T('repositories: %s', scalar @repo_events)) . "\n";
   my (@full, @side, @plain);
@@ -704,6 +782,7 @@ sub summary {
     T('News where you take part') . ": $n[1]",
     T('News with one of your keywords') . ": $n[2]" . comma() . T('other news') . ": $n[3]" . comma() . T('small updates') . ': ' . @minor,
     T('Your open PRs') . ': ' . @open_prs . ($turn ? comma() . T('perhaps your turn: %s', $turn) : ''),
+    (@branches ? T('Branches you can delete') . ': ' . @branches : ()),
     T('Not answered yet in your repositories') . ': ' . @unanswered,
     T('Changed pages') . ': ' . @page_events . comma() . T('new CPAN releases') . ': ' . @cpan_events . comma() . T('repositories pushed to') . ': ' . @repo_events,
     T('Not read') . ': ' . @problems . ($token ? '' : paren(T('and no Discussions, because there is no token'))) . comma() . T('requests') . ": $requests";
@@ -861,7 +940,7 @@ sub prune_state {
 sub list_places {
   my $p = sub { my ($t, @l) = @_; say "\n$t"; say "  $_" for @l ? @l : T('None') };
   say T('Configuration: %s', $opt{config});
-  $p->(T('Issues and PRs anywhere on GitHub that involve (your open PRs at every run)'), @{ $gh->{self} // [] });
+  $p->(T('Issues and PRs anywhere on GitHub that involve (your open PRs and left over branches at every run)'), @{ $gh->{self} // [] });
   $p->(T('Issues and PRs anywhere on GitHub that contain, with or without @'), @{ $gh->{search_names} // [] });
   $p->(T('All issues, PRs and Discussions of these organisations'), map { "https://github.com/$_" } @{ $gh->{orgs} // [] });
   $p->(T('Issues and PRs in the repositories of (unanswered ones at every run)'), map { "https://github.com/$_" } @{ $gh->{users} // [] });
@@ -969,6 +1048,14 @@ BEGIN {
     'only the first 100 of %s are listed' => '%s 件のうち、はじめの 100 件だけ載せました',
     'Your open PRs' => '自分が出して、まだ開いている PR',
     'perhaps your turn: %s' => '自分の番かもしれないもの %s',
+    'Branches left over from PRs by %s' => '%s の PR の、消し忘れたブランチ',
+    'Branches left over from closed PRs were not looked for, because there is no GitHub token.' => 'GitHub のトークンが無いので、消し忘れたブランチは調べていません。',
+    'Of %s PRs by %s only the latest %s were looked at for left over branches.' => '消し忘れたブランチは、PR %s 件(%s)のうち、新しいほうの %s 件だけを調べました。',
+    'Branches you can delete' => '消し忘れたブランチ',
+    'Use "Delete branch" at the end of the page of the PR, or the command.' => 'PR のページの下の「Delete branch」を押すか、コマンドで消します。',
+    'closed without a merge; delete it if it is no longer needed' => '取り込まれずに閉じた。用が済んでいれば消す',
+    'check first: the branch has changed since the PR' => '先に確かめる: PR の後にブランチが変わっている',
+    'difference' => '差分',
     'draft' => '下書き',
     'conflicts with the branch it is for' => '相手のブランチと衝突している',
     'last answer: %s' => '最後の返事 %s',
@@ -1028,7 +1115,7 @@ BEGIN {
     '(deleted user)' => '(消えた利用者)',
     "--since takes a number of days or YYYY-MM-DD\n" => "--since は日数か YYYY-MM-DD で書いてください\n",
     'Configuration: %s' => '設定: %s',
-    'Issues and PRs anywhere on GitHub that involve (your open PRs at every run)' => '自分が関わった issue・PR(GitHub 全体)(自分の開いている PR は毎回)',
+    'Issues and PRs anywhere on GitHub that involve (your open PRs and left over branches at every run)' => '自分が関わった issue・PR(GitHub 全体)(自分の開いている PR と、消し忘れたブランチは毎回)',
     'Issues and PRs anywhere on GitHub that contain, with or without @' => '名前が書かれた issue・PR(GitHub 全体、@ の有無を問わない)',
     'All issues, PRs and Discussions of these organisations' => '組織の issue・PR・Discussions の全部',
     'Issues and PRs in the repositories of (unanswered ones at every run)' => 'リポジトリの持ち主ごとの issue・PR(返事の無いものは毎回出す)',

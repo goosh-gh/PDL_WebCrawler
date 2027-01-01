@@ -31,7 +31,7 @@ elsif ($path =~ m{/search/issues$}) {
   @i = grep { $_->{updated_at} ge $from } @i if $from;
   @i = grep { !$_->{comments} } @i if $plain =~ /comments:0/;
   @i = grep { my $i = $_; $scope =~ /^(?:org|user):(.*)/ ? $i->{repository_url} =~ m{/repos/\Q$1\E/}i
-      : $scope =~ /^author:(.*)/ ? $i->{user}{login} eq $1 && $i->{state} eq 'open'
+      : $scope =~ /^author:(.*)/ ? $i->{user}{login} eq $1 && ($plain !~ /is:open/ || $i->{state} eq 'open')
       : $scope =~ /^involves:(.*)/ ? grep { $_ eq $1 } @{ $i->{x_involves} // [] } : 0 } @i;
   $data = { total_count => scalar @i, incomplete_results => JSON::PP::false, items => \@i };
 }

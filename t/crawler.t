@@ -190,6 +190,52 @@ like part($r, 'Not read'), qr/Open PRs by me: HTTP 500 boom/, 'and it is named';
 unlike $r, qr/PR 26\]/, 'one that is no longer open is gone';
 delete $db{fail};
 
+# Branches left over from closed PRs
+unlike $r, qr/Branches you can delete/, 'no section without left over branches';
+my %tips;
+my $closed = sub { my ($n, $branch, $merged, %d) = @_;    # the branch has the state of the PR, unless told otherwise
+  push @{ $db{items} }, issue('Far/away', $n, 'me', 400, 100 + $n / 100, state => $d{open} ? 'open' : 'closed', closed_at => $d{open} ? undef : ago(100),
+    pull_request => { merged_at => $merged ? ago(100) : undef });
+  my $at = "$api/repos/Far/away/pulls/$n";
+  my $fork = $d{fork} // 'me/away';
+  $db{paths}{$at} = { head => { sha => "sha$n", ref => $branch, repo => $d{no_fork} ? undef : { full_name => $fork, default_branch => 'main' } }, draft => JSON::PP::false };
+  $db{paths}{"$at/comments"} = $db{paths}{"$at/reviews"} = [];
+  $tips{$fork}{$branch} = $d{tip} // "sha$n" unless $d{deleted} or $d{no_fork};
+  $db{paths}{"$api/repos/$fork/branches"} = [ map { +{ name => $_, commit => { sha => $tips{$fork}{$_} } } } sort keys %{ $tips{$fork} } ];
+};
+$closed->(40, 'never-used', 0, deleted => 1);
+$closed->(41, 'changed', 1, tip => 'later');
+$closed->(42, 'given-up', 0);
+$closed->(43, 'fix/merged', 1);
+$closed->(44, 'deleted', 1, deleted => 1);
+$closed->(45, 'main', 1);
+$closed->(46, 'again', 1); $closed->(47, 'again', 0, open => 1, tip => 'sha47');
+$closed->(48, 'in-their-repo', 1, fork => 'Far/away');
+$closed->(49, 'fork-deleted', 1, no_fork => 1);
+$closed->(50, 'twice', 0); $closed->(51, 'twice', 1, tip => 'sha51');
+$closed->(52, q{it's;odd#1}, 1);
+$closed->(53, 'fork-gone-later', 1, fork => 'me/gone'); delete $db{paths}{"$api/repos/me/gone/branches"};
+push @{ $db{paths}{"$api/repos/me/away/branches"} }, { name => 'without-pr', commit => { sha => 'x' } };
+$r = run('left over branches');
+like $r, qr/^- Not read: 0,/m, 'everything was read';
+like $r, qr/^- Branches you can delete: 5$/m, 'counted';
+my $left = part($r, 'Branches you can delete');
+is join(' ', $left =~ /^- \[away PR (\d+)\]/mg), '43 52 51 42 41', 'merged, closed, changed; no default, reused, foreign, deleted or other branch';
+like $left, qr{PR 43\]\(https://github.com/Far/away/issues/43\) Title 43 — merged\n  - `git push https://github.com/me/away.git --delete fix/merged`\n}, 'page and command';
+like $left, qr/PR 42\].* — closed without a merge; delete it if it is no longer needed\n/, 'closed without a merge';
+like $left, qr{PR 41\].* — merged, \*\*check first: .*\*\* \(\[difference\]\(https://github.com/me/away/compare/sha41\.\.\.changed\)\)\n}, 'changed since';
+like $left, qr/--delete 'it'\\''s;odd#1'`/, 'an odd name is quoted for the shell';
+@{ $db{paths}{"$api/repos/me/away/branches"} } = grep { $_->{name} ne 'fix/merged' } @{ $db{paths}{"$api/repos/me/away/branches"} };
+$r = run('one branch deleted');
+is join(' ', part($r, 'Branches you can delete') =~ /^- \[away PR (\d+)\]/mg), '52 51 42 41', 'the others are still listed';
+unlike slurp("$tmp/log"), qr{/pulls/4[1-6] }, 'a closed PR is asked for only once';
+$db{fail} = { "$api/repos/Far/away/pulls/47" => { status => 500, message => 'boom' } };
+$r = run('an open PR that cannot be read, and branches');
+unlike $r, qr/Branches you can delete/, 'no branch is offered';
+like part($r, 'Not read'), qr/Branches left over from PRs by me: HTTP 500 boom/, 'and it is named';
+delete $db{fail};
+@{ $db{items} } = grep { $_->{number} < 40 } @{ $db{items} };
+
 # CI that ends after the push was reported, and failures that were repaired
 my $runs = $db{paths}{"$api/repos/Org/A/actions/runs"}{workflow_runs};
 my $ci = sub { unshift @$runs, { id => $_[0], name => 'ci', head_branch => 'main', status => $_[1] ? 'completed' : 'in_progress', conclusion => $_[1], display_title => "Run $_[0]", html_url => "u$_[0]" } };
@@ -245,6 +291,7 @@ unlink "$tmp/dir/token";
 $r = run('no token', '--since 3 --dry-run');
 like $r, qr/Discussions were not read, because there is no GitHub token/, 'says so';
 like $r, qr/Pushed to, not looked at further, 1: \[Org\/A\]/, 'and only names pushes';
+like $r, qr/Branches left over from closed PRs were not looked for/, 'nor looks for branches';
 unlike slurp("$tmp/log"), qr/graphql|token=\S/, 'and does not ask in vain';
 
 $r = run('Japanese', '--since 3 --dry-run --lang ja');
