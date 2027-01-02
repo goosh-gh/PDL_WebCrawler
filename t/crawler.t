@@ -237,6 +237,49 @@ like part($r, 'Not read'), qr/Branches left over from PRs by me: HTTP 500 boom/,
 delete $db{fail};
 @{ $db{items} } = grep { $_->{number} < 40 } @{ $db{items} };
 
+# Merged PRs that are not on CPAN yet
+unlike $r, qr/not on CPAN yet/, 'no section for repositories that are not on CPAN';
+my $merged = sub { my ($repo, $n, $hours, %compare) = @_;    # the state of the merge, seen from a tag
+  push @{ $db{items} }, issue($repo, $n, 'me', 900, 200, state => 'closed', closed_at => ago($hours), pull_request => { merged_at => ago($hours) });
+  $db{paths}{"$api/repos/$repo/pulls/$n"} = { head => { sha => "sha$n", ref => 'b', repo => undef }, merge_commit_sha => "merge$n" };
+  $db{paths}{"$api/repos/$repo/compare/$_...merge$n"} = { status => $compare{$_} } for keys %compare;
+};
+my $latest = sub { my ($dist, $version, $hours, $url) = @_;
+  return { name => "$dist-$version", distribution => $dist, version => $version, author => 'ED', date => ago($hours), resources => { repository => { url => $url } } } };
+$db{latest} = [ $latest->('PDL', '2.106', 300, 'git://github.com/Far/pdl.git'), $latest->('PDL-Old', '9', 1, 'git://github.com/Far/pdl.git'),
+  $latest->('Alien-X', 'v0.2', 300, 'https://github.com/Far/perl-Alien-X'), $latest->('Own', '1', 300, 'https://github.com/me/own') ];
+$merged->('Far/pdl', 61, 250);
+$merged->('Far/pdl', 62, 310, 'v2.106' => 'diverged');
+$merged->('Far/pdl', 63, 320, 'v2.106' => 'behind');
+$merged->('Far/perl-Alien-X', 64, 315);
+$merged->('Far/perl-Alien-X', 65, 310, '0.2' => 'identical');
+$merged->('Far/perl-Alien-X', 66, 24 * 400);
+$merged->('Far/not-perl', 67, 310);
+$merged->('me/own', 68, 200);
+$r = run('merged PRs');
+like $r, qr/^- Not read: 0,/m, 'everything was read';
+like $r, qr/^- Merged, not on CPAN yet: 3$/m, 'counted';
+my $wait = part($r, 'Merged, not on CPAN yet');
+like $wait, qr{^- \[pdl PR 61\]\S* Title 61 \(merged [-\d: ]+\) — not in the latest release, \[PDL 2\.106\]\(https://metacpan\.org/release/ED/PDL-2\.106\)}m, 'merged after the release';
+like $wait, qr/PR 62\].*not in the latest release/, 'merged before it, but the release is from another branch';
+like $wait, qr/PR 64\].*unknown whether it is in \[Alien-X v0\.2\]/, 'no tag';
+is scalar(() = $wait =~ /^- /mg), 3, 'not listed: in the release already, unknown for more than a year, not on CPAN, own repository';
+unlike slurp("$tmp/log"), qr{compare/\S*merge61}, 'a release before the merge needs no comparison';
+$db{latest}[0] = $latest->('PDL', '2.107', 1, 'git://github.com/Far/pdl.git');
+$db{paths}{"$api/repos/Far/pdl/compare/v2.107...merge61"} = { status => 'behind' };
+$db{fail} = { "$api/repos/Far/pdl/compare/v2.107...merge62" => { status => 500, message => 'boom' } };
+$r = run('a new release');
+like $r, qr/^- Merged, not on CPAN yet: 1, now on CPAN: 1$/m, 'counted';
+like part($r, 'Merged, not on CPAN yet'), qr/\A\n- \[pdl PR 61\].*\*\*is now on CPAN, in \[PDL 2\.107\]/, 'told first';
+like part($r, 'Not read'), qr/Merged PRs by me and CPAN: HTTP 500 boom/, 'one that could not be compared is named';
+delete $db{fail};
+$db{paths}{"$api/repos/Far/pdl/compare/v2.107...merge62"} = { status => 'diverged' };
+$r = run('after the new release');
+is join(' ', part($r, 'Merged, not on CPAN yet') =~ /^- \[\S+ PR (\d+)\]/mg), '64 62', 'told once, the other still waits';
+unlike slurp("$tmp/log"), qr{/pulls/6}, 'a merged PR is asked for only once';
+@{ $db{items} } = grep { $_->{number} < 40 } @{ $db{items} };
+delete $db{latest};
+
 # CI that ends after the push was reported, and failures that were repaired
 my $runs = $db{paths}{"$api/repos/Org/A/actions/runs"}{workflow_runs};
 my $ci = sub { unshift @$runs, { id => $_[0], name => 'ci', head_branch => 'main', status => $_[1] ? 'completed' : 'in_progress', conclusion => $_[1], display_title => "Run $_[0]", html_url => "u$_[0]" } };

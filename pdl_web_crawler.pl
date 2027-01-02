@@ -24,7 +24,7 @@ use MIME::Base64 qw(decode_base64);
 use POSIX qw(strftime);
 use Time::Local qw(timegm);
 
-our $VERSION = '0.05';
+our $VERSION = '0.06';
 our (%JA, @item_errors);
 my $API  = 'https://api.github.com';
 my $CPAN = 'https://fastapi.metacpan.org/v1';
@@ -64,16 +64,17 @@ flock $lock, LOCK_EX | LOCK_NB or die T("Another pdl_web_crawler.pl is running.\
 
 my $state_file = "$opt{dir}/state.json";
 my $state = -s $state_file ? JSON::PP->new->utf8->decode(slurp($state_file)) : {};
-$state->{$_} //= {} for qw(last_ok items repos cpan pages gists pr_heads);
+$state->{$_} //= {} for qw(last_ok items repos cpan pages gists pr_heads pr_cpan);
 my $now = time;
 my $first_days = $cfg->{first_run_days} // 3;
 my $forced = defined $opt{since} ? since_arg($opt{since}) : undef;
 my $tmp = File::Temp->newdir;
 my ($requests, @problems, @notes, %done, %involved, %rate, %visited) = (0);
-my (@events, @open_prs, @branches, @unanswered, @minor, @repo_events, @cpan_events, @cpan_now, @pickups, @page_events);
+my (@events, @open_prs, @branches, @unanswered, @minor, @repo_events, @cpan_events, @cpan_now, @pickups, @cpan_waits, @page_events);
 
 run_github();
 run_cpan($cfg->{cpan}) if $cfg->{cpan};
+if ($cfg->{cpan} and $token) { for my $login (@{ $gh->{self} // [] }) { source("cpan-wait:$login", T('Merged PRs by %s and CPAN', $login), sub { cpan_waits($login) }) } }
 run_page($_) for @{ $cfg->{pages} // [] };
 
 my $report = report();
@@ -222,33 +223,21 @@ sub open_pr_details {
 # until they are deleted.  The search starts from the PRs, so a branch that never had one is not named.
 sub leftover_branches {
   my ($login) = @_;
-  my (@prs, $d);
-  for my $page (1 .. 10) {
-    $d = github("/search/issues?per_page=100&sort=created&order=desc&page=$page&q=" . uri("author:$login is:pull-request"));
-    die T('the search result is incomplete (timeout at GitHub)'), "\n" if $d->{incomplete_results};
-    push @prs, @{ $d->{items} };
-    last if @prs >= $d->{total_count} or !@{ $d->{items} };
-  }
-  push @notes, T('Of %s PRs by %s only the latest %s were looked at for left over branches.', $d->{total_count}, $login, scalar @prs) if $d->{total_count} > @prs;
+  my ($total, @prs) = own_prs($login);
+  push @notes, T('Of %s PRs by %s only the latest %s were looked at for left over branches.', $total, $login, scalar @prs) if $total > @prs;
   my %open_head = map { lc "$_->{repo}/$_->{number}" => $_->{head} } @open_prs;
   my (%in_use, %closed, @errors);
   # Open PRs first: if one of them cannot be read, its branch could be taken for a left over one, so stop.
   for my $it (sort { ($b->{state} eq 'open') <=> ($a->{state} eq 'open') } @prs) {
     (my $repo = $it->{repository_url}) =~ s{.*/repos/}{};
     my $key = lc "$repo/$it->{number}";
-    my $pull = sub { pr_head(github("/repos/$repo/pulls/$it->{number}")) };
     if ($it->{state} eq 'open') {
-      my $h = $open_head{$key} // $pull->();
+      my $h = $open_head{$key} // pr_head(github("/repos/$repo/pulls/$it->{number}"));
       $in_use{"$h->{repo}\0$h->{branch}"} = 1 if $h->{repo};
       next;
     }
-    # What a closed PR was made from does not change, so it is asked only once
-    my $h = $state->{pr_heads}{$key};
-    if (!$h or $h->{closed} ne $it->{closed_at}) {
-      $h = eval { $pull->() };
-      if (!$h) { die $@ if $rate{stop}; push @errors, $@ =~ s/\s+\z//r; next }
-      $state->{pr_heads}{$key} = { %$h, closed => $it->{closed_at} };
-    }
+    my $h = eval { closed_pr_head($repo, $it) };
+    if (!$h) { die $@ if $rate{stop}; push @errors, $@ =~ s/\s+\z//r; next }
     next if !$h->{repo} or !$self{ lc((split m{/}, $h->{repo})[0]) } or $h->{branch} eq $h->{default};
     push @{ $closed{ $h->{repo} }{ $h->{branch} } }, { repo => $repo, number => $it->{number}, kind => 'PR', title => $it->{title}, url => $it->{html_url},
       sha => $h->{sha}, closed => $it->{closed_at}, merged => $it->{pull_request}{merged_at} ? 1 : 0 };
@@ -269,6 +258,32 @@ sub leftover_branches {
     }
   }
   die join('; ', uniq(@errors)), "\n" if @errors;
+}
+
+# All PRs by the user, the latest first: how many there are, and the first 1000 of them
+sub own_prs {
+  my ($login) = @_;
+  state %found;
+  return @{ $found{$login} } if $found{$login};
+  my (@prs, $d);
+  for my $page (1 .. 10) {
+    $d = github("/search/issues?per_page=100&sort=created&order=desc&page=$page&q=" . uri("author:$login is:pull-request"));
+    die T('the search result is incomplete (timeout at GitHub)'), "\n" if $d->{incomplete_results};
+    push @prs, @{ $d->{items} };
+    last if @prs >= $d->{total_count} or !@{ $d->{items} };
+  }
+  $found{$login} = [ $d->{total_count}, @prs ];
+  return @{ $found{$login} };
+}
+
+# What a closed PR was made from, and the commit that merged it, do not change, so this is asked only once
+sub closed_pr_head {
+  my ($repo, $it) = @_;
+  my $key = lc "$repo/$it->{number}";
+  my $h = $state->{pr_heads}{$key};
+  return $h if $h and $h->{closed} eq $it->{closed_at} and exists $h->{merge};    # version 0.05 did not keep "merge"
+  my $d = github("/repos/$repo/pulls/$it->{number}");
+  return $state->{pr_heads}{$key} = { %{ pr_head($d) }, closed => $it->{closed_at}, merge => $d->{merge_commit_sha} };
 }
 
 # Where a PR comes from.  GitHub gives no repository if the fork was deleted.
@@ -626,8 +641,7 @@ sub cpan_pickup {
   my (%text, @errors);
   for my $r (@all) {
     $r->{on_github} = 'unknown';
-    my $repo = $r->{resources}{repository} // {};
-    my ($name) = map { m{\bgithub\.com[/:]([\w.-]+/[\w.-]+?)(?:\.git)?/?$}i ? $1 : () } grep { defined } @$repo{qw(web url)};
+    my $name = release_repo($r);
     next unless $name and $r->{items};    # without an entry on CPAN, its absence at GitHub means nothing
     my $path = "/repos/$name/contents/" . join '/', map { uri($_) } split m{/}, $r->{changes_file};
     if (!exists $text{$path}) {
@@ -638,6 +652,78 @@ sub cpan_pickup {
     $r->{on_github} = changes_items($text{$path}, $r->{version}) ? 'yes' : 'no' if length $text{$path};
   }
   die join('; ', uniq(@errors)), "\n" if @errors;
+}
+
+# Merged PRs in the repositories of others whose commit is not in the latest release on CPAN.  Listed at
+# every run until it is there, which is told once.
+sub cpan_waits {
+  my ($login) = @_;
+  my ($total, @prs) = own_prs($login);
+  my (%repo, @errors);
+  for my $it (grep { $_->{pull_request}{merged_at} } @prs) {
+    (my $repo = $it->{repository_url}) =~ s{.*/repos/}{};
+    my $key = lc "$repo/$it->{number}";
+    push @{ $repo{$repo} }, { repo => $repo, number => $it->{number}, kind => 'PR', title => $it->{title}, url => $it->{html_url}, merged => $it->{pull_request}{merged_at}, key => $key, it => $it }
+      if !$self{ lc((split m{/}, $repo)[0]) } and ($state->{pr_cpan}{$key} // '') ne 'released';
+  }
+  my $release = latest_releases(keys %repo);
+  for my $repo (sort keys %repo) {
+    my $rel = $release->{$repo} or next;    # not a distribution on CPAN
+    for my $pr (@{ $repo{$repo} }) {
+      my $there = eval { is_released($pr, $rel) };
+      if (!defined $there) { die $@ if $rate{stop}; push @errors, $@ =~ s/\s+\z//r; next }
+      # Without a tag it can never be told, so name it for a year only
+      next if $there eq 'unknown' and $now - epoch($pr->{merged}) > 365 * 86400;
+      my $was = $state->{pr_cpan}{ $pr->{key} };
+      $state->{pr_cpan}{ $pr->{key} } = $there eq 'yes' ? 'released' : 'waiting';
+      push @cpan_waits, { pr => $pr, release => $rel, there => $there } if $there ne 'yes' or $was;    # what was there from the start is no news
+    }
+  }
+  die join('; ', uniq(@errors)), "\n" if @errors;
+}
+
+# The latest release on CPAN of what is in each of these repositories, by the address in its metadata
+sub latest_releases {
+  my @repos = @_ or return {};
+  my %urls = map { my $n = $_; map { ("https://$_" => 1, "https://$_.git" => 1, "http://$_" => 1, "http://$_.git" => 1, "git://$_" => 1, "git://$_.git" => 1,
+    "ssh://git\@$_.git" => 1, 'git@' . ($_ =~ s{/}{:}r) . '.git' => 1) } "github.com/$n", lc "github.com/$n" } @repos;
+  my @urls = sort keys %urls;
+  my $r = http("$CPAN/release/_search", headers => ['Content-Type: application/json'], post => JSON::PP->new->utf8->encode({
+    size => 500, sort => [ { date => 'desc' } ], _source => [qw(name distribution version author date resources.repository)],
+    query => { bool => { filter => [ { term => { status => 'latest' } }, { bool => { should => [ map { +{ terms => { "resources.repository.$_" => \@urls } } } qw(url web) ] } } ] } } }));
+  die "HTTP $r->{status} " . substr($r->{content}, 0, 200) . "\n" if $r->{status} != 200;
+  my $hits = JSON::PP->new->utf8->decode($r->{content})->{hits}{hits};
+  ref $hits eq 'ARRAY' or die T("the form of MetaCPAN's answer has changed"), "\n";
+  my %by;
+  for my $rel (map { $_->{_source} } @$hits) { push @{ $by{ lc(release_repo($rel) // '') } }, $rel }
+  # An old distribution may name the same repository: take the one with its name, else the latest
+  my %latest;
+  for my $repo (@repos) {
+    my $name = lc $repo =~ s{.*/}{}r;
+    ($latest{$repo}) = sort { (lc $b->{distribution} eq $name) <=> (lc $a->{distribution} eq $name) || $b->{date} cmp $a->{date} } @{ $by{ lc $repo } // [] };
+  }
+  return \%latest;
+}
+
+# The repository at GitHub that the metadata of a release names
+sub release_repo {
+  my ($rel) = @_;
+  my ($name) = map { m{\bgithub\.com[/:]([\w.-]+/[\w.-]+?)(?:\.git)?/?$}i ? $1 : () } grep { defined } @{ $rel->{resources}{repository} // {} }{qw(web url)};
+  return $name;
+}
+
+# Is the commit that merged this PR in the release?  The tag tells; a date would not, as a release can come from another branch.
+sub is_released {
+  my ($pr, $rel) = @_;
+  return 'no' if epoch($rel->{date}) < epoch($pr->{merged});
+  my $sha = closed_pr_head($pr->{repo}, $pr->{it})->{merge} or return 'unknown';
+  my $v = $rel->{version} =~ s/^v//r;
+  for my $tag ($v, "v$v", "$rel->{distribution}-$v") {
+    my $d = eval { github("/repos/$pr->{repo}/compare/" . uri($tag) . "...$sha?per_page=1") };
+    if (!$d) { die $@ unless $@ =~ /^HTTP 404/; next }
+    return $d->{status} =~ /^(?:identical|behind)$/ ? 'yes' : 'no';
+  }
+  return 'unknown';
 }
 
 # The items under the heading of a version in a Changes file.  Nothing if there is no such heading.
@@ -752,6 +838,8 @@ sub report {
     sort { ($b->{my_turn} // 0) <=> ($a->{my_turn} // 0) || $a->{created} cmp $b->{created} } @open_prs) if @open_prs;
   $o .= "\n## " . T('Branches you can delete') . paren(scalar @branches) . "\n\n" . T('Use "Delete branch" at the end of the page of the PR, or the command.') . "\n\n"
     . join('', map { branch_md($_) } sort { branch_rank($a) <=> branch_rank($b) } @branches) if @branches;
+  $o .= "\n## " . T('Merged, not on CPAN yet') . paren(scalar grep { $_->{there} ne 'yes' } @cpan_waits) . "\n\n"
+    . join('', map { cpan_wait_md($_) } sort { ($b->{there} eq 'yes') <=> ($a->{there} eq 'yes') || $a->{pr}{merged} cmp $b->{pr}{merged} } @cpan_waits) if @cpan_waits;
   $o .= "\n## " . T('Not answered yet in your repositories') . paren(scalar @unanswered) . "\n\n"
     . join('', map { '- ' . link_md($_) . paren(login($_->{author}) . comma() . when_($_->{created})) . "\n" } @unanswered) if @unanswered;
 
@@ -823,6 +911,15 @@ sub branch_md {
   return '- ' . link_md($pr) . " — $what\n  - `git push https://github.com/$left->{repo}.git --delete $arg`\n";
 }
 
+sub cpan_wait_md {
+  my ($w) = @_;
+  my $rel = $w->{release};
+  my $name = "[$rel->{distribution} $rel->{version}](https://metacpan.org/release/$rel->{author}/$rel->{name})" . paren(when_($rel->{date}));
+  my $what = $w->{there} eq 'yes' ? '**' . T('is now on CPAN, in %s', $name) . '**' : $w->{there} eq 'no' ? T('not in the latest release, %s', $name)
+    : T('unknown whether it is in %s, because that version has no tag at GitHub', $name);
+  return '- ' . link_md($w->{pr}) . paren(T('merged') . ' ' . when_($w->{pr}{merged})) . " — $what\n";
+}
+
 sub pickup_md {
   my ($p) = @_;
   my @r = @{ $p->{releases} };
@@ -890,12 +987,14 @@ sub summary {
   my @n = map { my $s = $_; scalar grep { $_->{section} == $s } @events } 1 .. 4;
   my $pages = grep { is_named_page($_) } @page_events;
   my $turn = grep { $_->{my_turn} } @open_prs;
+  my $wait = grep { $_->{there} ne 'yes' } @cpan_waits;
   return join '', map { "- $_\n" }
     T('Your name is mentioned') . ": $n[0]" . ($pages ? comma() . T('and on pages: %s', $pages) : ''),
     T('News where you take part') . ": $n[1]",
     T('News with one of your keywords') . ": $n[2]" . comma() . T('other news') . ": $n[3]" . comma() . T('small updates') . ': ' . @minor,
     T('Your open PRs') . ': ' . @open_prs . ($turn ? comma() . T('perhaps your turn: %s', $turn) : ''),
     (@branches ? T('Branches you can delete') . ': ' . @branches : ()),
+    (@cpan_waits ? T('Merged, not on CPAN yet') . ': ' . $wait . ($wait < @cpan_waits ? comma() . T('now on CPAN: %s', @cpan_waits - $wait) : '') : ()),
     T('Not answered yet in your repositories') . ': ' . @unanswered,
     T('Changed pages') . ': ' . @page_events . comma() . T('new CPAN releases') . ': ' . @cpan_events . comma() . T('repositories pushed to') . ': ' . @repo_events,
     (map { T('CPAN releases by %s', $_->{author}) . ' ' . pickup_count($_) } @pickups),
@@ -1169,6 +1268,12 @@ BEGIN {
     'Branches left over from closed PRs were not looked for, because there is no GitHub token.' => 'GitHub のトークンが無いので、消し忘れたブランチは調べていません。',
     'Of %s PRs by %s only the latest %s were looked at for left over branches.' => '消し忘れたブランチは、PR %s 件(%s)のうち、新しいほうの %s 件だけを調べました。',
     'Branches you can delete' => '消し忘れたブランチ',
+    'Merged PRs by %s and CPAN' => '%s の取り込まれた PR と、CPAN',
+    'Merged, not on CPAN yet' => '取り込み済みで、CPAN にはまだ出ていない PR',
+    'now on CPAN: %s' => 'CPAN に出たもの %s',
+    'is now on CPAN, in %s' => 'CPAN に出た: %s に入っている',
+    'not in the latest release, %s' => '今の版 %s には入っていない',
+    'unknown whether it is in %s, because that version has no tag at GitHub' => '%s に入っているかは分からない(GitHub に、その版のタグが無い)',
     'Use "Delete branch" at the end of the page of the PR, or the command.' => 'PR のページの下の「Delete branch」を押すか、コマンドで消します。',
     'closed without a merge; delete it if it is no longer needed' => '取り込まれずに閉じた。用が済んでいれば消す',
     'check first: the branch has changed since the PR' => '先に確かめる: PR の後にブランチが変わっている',

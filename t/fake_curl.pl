@@ -43,6 +43,12 @@ elsif ($path =~ m{/graphql$}) {
 }
 elsif ($path =~ m{/release/_search$}) {
   my ($range, $filter) = @{ decode_json($post)->{query}{bool}{filter} };
+  if ($range->{term}) {    # the latest releases by repository
+    my %url = map { $_ => 1 } @{ $filter->{bool}{should}[0]{terms}{'resources.repository.url'} };
+    print {$log} "latest\n";
+    $range = { range => { date => { gte => '' } } };
+    $db->{cpan} = [ grep { $url{ $_->{resources}{repository}{url} // '' } } @{ $db->{latest} // [] } ];
+  }
   my %author = map { $_ => 1 } @{ ($filter->{terms} // {})->{author} // [] };
   $data = { hits => { hits => [ map { +{ _source => $_ } } grep { (!%author || $author{ $_->{author} }) && $_->{date} ge $range->{range}{date}{gte} } @{ $db->{cpan} } ] } };
 }
