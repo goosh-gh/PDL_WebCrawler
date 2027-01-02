@@ -6,6 +6,7 @@ use Encode qw(decode);
 use File::Temp;
 use FindBin;
 use JSON::PP;
+use MIME::Base64 qw(encode_base64);
 use POSIX qw(strftime);
 use Test::More;
 
@@ -271,6 +272,51 @@ $r = run('more CI runs than one page');
 like $r, qr/^- CI failures before a later run: ci \[1\]\(u14\) \(main, passed since\)$/m, 'all pages are read';
 delete $db{runs_per_page};
 
+# What chosen authors released lately
+unlike $r, qr/CPAN releases by/, 'no section without "pickup"';
+$config{cpan}{pickup} = [ 'CJ', 'QUIET' ];
+my $release = sub { my ($dist, $version, $hours, $cpan, $github, $url) = @_;    # hours ago, Changes on CPAN and at GitHub
+  push @{ $db{cpan} }, { name => "$dist-$version", distribution => $dist, version => $version, author => 'CJ', date => ago($hours),
+    resources => { repository => { type => 'git', url => $url // "https://github.com/Org/$dist.git" } } };
+  $db{changes}{"CJ/$dist-$version"} = $cpan;
+  $db{paths}{"$api/repos/Org/$dist/contents/Changes"} = { encoding => 'base64', content => encode_base64($github) } if defined $github;
+};
+my $next = "Revision history\n\n{{\$NEXT}}\n    - Not released yet\n\n";
+my $old = "0.1  2026-12-24\n    - Old item\n";
+my $both = "0.2  2027-01-01\n    - Document  public functions.\n\n$old";
+$release->('PDL-A', '0.2', 30, $both, "$next$both");
+$release->('PDL-B', '0.2', 29, "0.2  2027-01-01\n    - Document public functions\n    - Fix a_b in\n      two lines\n    * Star\n\n    Plain words\n$old", "$next$old");
+$release->('PDL-C', 'v1.2.0', 28, "## [1.2.0] - 2027-01-01\n\n### Added\n- Markdown\n\n## [1.1.0]\n- Older\n", "v1.2.0\n- Markdown\n", 'git@github.com:Org/PDL-C.git');
+$release->('PDL-D', '0.20', 27, "0.2\n - Other version\n", $both);
+$release->('PDL-E', '0.2', 26, $both, undef);
+$release->('PDL-F', '0.2', 25, undef, undef);
+$release->('PDL-G', '0.2', 24, $both, undef, 'https://example.org/g.git');
+$release->('PDL-H', '0.2', 24 * 5, $both, $both);
+$r = run('pickup');
+like $r, qr/^- Not read: 0,/m, 'everything was read';
+like $r, qr/^- CPAN releases by CJ since [-\d: ]+: 7, not reported before: 7\n- CPAN releases by QUIET since [-\d: ]+: 0, /m, 'counted; five days ago is too old';
+my $cj = part($r, '[CJ]');
+like $cj, qr/\A\nPDL-A 0\.2, PDL-B 0\.2, PDL-C v1\.2\.0, PDL-D 0\.20, PDL-E 0\.2, PDL-F 0\.2, PDL-G 0\.2\n/, 'names and versions in one line';
+like $cj, qr/^- \*\*Not in the Changes file on the default branch at GitHub:\*\* PDL-B 0\.2$/m, 'not at GitHub';
+like $cj, qr/^- Could not be compared with GitHub: PDL-D 0\.20, PDL-E 0\.2, PDL-F 0\.2, PDL-G 0\.2$/m, 'no entry on CPAN, no file at GitHub, no Changes, not at GitHub';
+like $cj, qr/^- Nothing in Changes about this version: PDL-D 0\.20, PDL-F 0\.2$/m, '0.2 is not 0.20';
+like $cj, qr/^- Document  ?public functions\.? \(4: PDL-A 0\.2, PDL-B 0\.2, PDL-E 0\.2, PDL-G 0\.2\)$/m, 'the same words are given once';
+like $cj, qr/^- \*\*PDL-B 0\.2\*\*\n  - Fix a\\_b in two lines\n  - Star\n  - Plain words\n- \*\*PDL-C v1\.2\.0\*\*\n  - Markdown\n\n\z/m, 'the rest by release';
+unlike $cj, qr/Not released yet|Old/, 'only the version itself';
+like part($r, '[QUIET]'), qr/\A\nNone\n/, 'an author without releases';
+$r = run('pickup again');
+like $r, qr/new CPAN releases: 0,/, 'nothing new';
+like $r, qr/^- CPAN releases by CJ since [-\d: ]+: 7, not reported before: 0$/m, 'but still listed';
+$db{fail} = { "$api/repos/Org/PDL-A/contents/Changes" => { status => 500, message => 'boom' } };
+$r = run('pickup, one repository cannot be read');
+like part($r, 'Not read'), qr/Latest releases by CJ, QUIET: HTTP 500 boom/, 'it is named';
+like part($r, '[CJ]'), qr/at GitHub:\*\* PDL-B 0\.2\n- Could not be compared with GitHub: PDL-A 0\.2, PDL-D/, 'and the others are compared';
+$db{fail} = { 'https://fastapi.metacpan.org/v1/changes/by_releases' => { status => 503, message => 'busy' } };
+$r = run('pickup without Changes');
+like part($r, '[CJ]'), qr/\A\nPDL-A 0\.2, [^\n]*\n\n\z/, 'the names are there all the same';
+delete $db{fail};
+like run('pickup with --since', '--since 7 --dry-run'), qr/^- CPAN releases by CJ since [-\d: ]+: 8$/m, '--since goes back further';
+
 # Paging
 $db{page_size} = 2;
 $db{items}[0]{updated_at} = ago(0);
@@ -292,7 +338,8 @@ $r = run('no token', '--since 3 --dry-run');
 like $r, qr/Discussions were not read, because there is no GitHub token/, 'says so';
 like $r, qr/Pushed to, not looked at further, 1: \[Org\/A\]/, 'and only names pushes';
 like $r, qr/Branches left over from closed PRs were not looked for/, 'nor looks for branches';
-unlike slurp("$tmp/log"), qr/graphql|token=\S/, 'and does not ask in vain';
+like $r, qr/The releases by CJ, QUIET were not compared with GitHub/, 'nor compares releases';
+unlike slurp("$tmp/log"), qr/graphql|contents|token=\S/, 'and does not ask in vain';
 
 $r = run('Japanese', '--since 3 --dry-run --lang ja');
 like $r, qr/^# PDL まわりの巡回 /m, 'Japanese report';

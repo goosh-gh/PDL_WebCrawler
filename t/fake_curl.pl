@@ -41,7 +41,15 @@ elsif ($path =~ m{/graphql$}) {
   $data = $r->{query} =~ /search\(/ ? { data => { search => { %page, nodes => $db->{discussions} } } }
     : { data => { node => { comments => { %page, nodes => $db->{discussion_comments}{ $r->{variables}{id} } } } } };
 }
-elsif ($path =~ m{/release/_search$}) { $data = { hits => { hits => [ map { +{ _source => $_ } } @{ $db->{cpan} } ] } } }
+elsif ($path =~ m{/release/_search$}) {
+  my ($range, $filter) = @{ decode_json($post)->{query}{bool}{filter} };
+  my %author = map { $_ => 1 } @{ ($filter->{terms} // {})->{author} // [] };
+  $data = { hits => { hits => [ map { +{ _source => $_ } } grep { (!%author || $author{ $_->{author} }) && $_->{date} ge $range->{range}{date}{gte} } @{ $db->{cpan} } ] } };
+}
+elsif ($path =~ m{/changes/by_releases$}) {
+  $data = { changes => [ map { my ($author, $name) = split m{/}; my $t = $db->{changes}{$_};
+    defined $t ? { author => $author, release => $name, changes_text => $t, changes_file => 'Changes' } : () } $query =~ /release=([^&]+)/g ] };
+}
 elsif ($q{head_sha}) { $data = { workflow_runs => $db->{runs}{ $q{head_sha} } // [] } }
 elsif (exists $db->{paths}{$path}) {
   $data = $db->{paths}{$path};

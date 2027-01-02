@@ -35,6 +35,8 @@
     "prefixes": ["PDL"],                       # new releases of distributions whose name begins like this
     "authors": ["ETJ", "CJCOLLIER"],           # and everything by these authors
     "show_current": ["PDL"],                   # the current version of these, at every run
+    "pickup": [],                              # authors, such as "ETJ": what they released lately, at every run, with what Changes says
+    "pickup_days": 3,                          # how many days "lately" is
   },
 
   # Ordinary pages: the lines that are new since the last run.

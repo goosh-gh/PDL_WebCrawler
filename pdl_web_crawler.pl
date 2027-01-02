@@ -20,10 +20,11 @@ use File::Path qw(make_path);
 use File::Temp ();
 use Getopt::Long qw(GetOptions);
 use JSON::PP ();
+use MIME::Base64 qw(decode_base64);
 use POSIX qw(strftime);
 use Time::Local qw(timegm);
 
-our $VERSION = '0.04';
+our $VERSION = '0.05';
 our (%JA, @item_errors);
 my $API  = 'https://api.github.com';
 my $CPAN = 'https://fastapi.metacpan.org/v1';
@@ -69,7 +70,7 @@ my $first_days = $cfg->{first_run_days} // 3;
 my $forced = defined $opt{since} ? since_arg($opt{since}) : undef;
 my $tmp = File::Temp->newdir;
 my ($requests, @problems, @notes, %done, %involved, %rate, %visited) = (0);
-my (@events, @open_prs, @branches, @unanswered, @minor, @repo_events, @cpan_events, @cpan_now, @page_events);
+my (@events, @open_prs, @branches, @unanswered, @minor, @repo_events, @cpan_events, @cpan_now, @pickups, @page_events);
 
 run_github();
 run_cpan($cfg->{cpan}) if $cfg->{cpan};
@@ -560,23 +561,20 @@ sub github_request {
 
 sub run_cpan {
   my ($c) = @_;
+  my @pickup = @{ $c->{pickup} // [] };
+  my %before = %{ $state->{cpan} };
   source('cpan', T('New releases on CPAN'), sub {
     my ($from) = @_;
-    my @should = ((map { +{ prefix => { distribution => $_ } } } @{ $c->{prefixes} // [] }),
-      @{ $c->{authors} // [] } ? { terms => { author => $c->{authors} } } : ());
-    my $r = http("$CPAN/release/_search", headers => ['Content-Type: application/json'], post => JSON::PP->new->utf8->encode({
-      size => 500, sort => [ { date => 'desc' } ], _source => [qw(name distribution version author date)],
-      query => { bool => { filter => [ { range => { date => { gte => strftime('%Y-%m-%dT%H:%M:%S', gmtime $from) } } }, { bool => { should => \@should } } ] } } }));
-    die "HTTP $r->{status} " . substr($r->{content}, 0, 200) . "\n" if $r->{status} != 200;
-    my $hits = JSON::PP->new->utf8->decode($r->{content})->{hits}{hits};
-    ref $hits eq 'ARRAY' or die T("the form of MetaCPAN's answer has changed"), "\n";
-    for my $r (map { $_->{_source} } @$hits) {
+    my @authors = uniq(@{ $c->{authors} // [] }, @pickup);
+    my @should = ((map { +{ prefix => { distribution => $_ } } } @{ $c->{prefixes} // [] }), @authors ? { terms => { author => \@authors } } : ());
+    for my $r (cpan_releases($from, { bool => { should => \@should } })) {
       my $key = "$r->{author}/$r->{name}";
       next if $state->{cpan}{$key} and !defined $forced;
       $state->{cpan}{$key} = $r->{date};
       push @cpan_events, $r;
     }
   });
+  source('cpan-pickup', T('Latest releases by %s', join ', ', @pickup), sub { cpan_pickup($_[0], $c->{pickup_days} // 3, \%before, @pickup) }) if @pickup;
   source('cpan-now', T('Current releases on CPAN'), sub {
     for my $dist (@{ $c->{show_current} // [] }) {
       my $r = http("$CPAN/release/$dist");
@@ -585,6 +583,83 @@ sub run_cpan {
       push @cpan_now, JSON::PP->new->utf8->decode($r->{content});
     }
   });
+}
+
+# The releases since a time that match a filter, the latest first
+sub cpan_releases {
+  my ($from, $filter) = @_;
+  my $r = http("$CPAN/release/_search", headers => ['Content-Type: application/json'], post => JSON::PP->new->utf8->encode({
+    size => 500, sort => [ { date => 'desc' } ], _source => [qw(name distribution version author date resources.repository)],
+    query => { bool => { filter => [ { range => { date => { gte => strftime('%Y-%m-%dT%H:%M:%S', gmtime $from) } } }, $filter ] } } }));
+  die "HTTP $r->{status} " . substr($r->{content}, 0, 200) . "\n" if $r->{status} != 200;
+  my $hits = JSON::PP->new->utf8->decode($r->{content})->{hits}{hits};
+  ref $hits eq 'ARRAY' or die T("the form of MetaCPAN's answer has changed"), "\n";
+  return map { $_->{_source} } @$hits;
+}
+
+# What these authors released in the last days, also if it was reported before, with what Changes says
+sub cpan_pickup {
+  my ($from, $days, $before, @authors) = @_;
+  $from = min($from, $now - $days * 86400) unless defined $forced;
+  my @all = cpan_releases($from, { terms => { author => \@authors } });
+  for my $author (@authors) {
+    my @r = sort { $a->{distribution} cmp $b->{distribution} || $a->{date} cmp $b->{date} } grep { $_->{author} eq $author } @all;
+    push @pickups, { author => $author, from => $from, releases => \@r, new => scalar grep { !$before->{"$author/$_->{name}"} } @r };
+  }
+  $state->{cpan}{"$_->{author}/$_->{name}"} //= $_->{date} for @all;
+  # What follows may fail; the names are in the report all the same
+  my %changes;
+  for (my @rest = @all; my @some = splice @rest, 0, 50;) {
+    my $r = http("$CPAN/changes/by_releases?" . join '&', map { 'release=' . uri("$_->{author}/$_->{name}") } @some);
+    die "HTTP $r->{status} (Changes)\n" if $r->{status} != 200;
+    my $list = JSON::PP->new->utf8->decode($r->{content})->{changes};
+    ref $list eq 'ARRAY' or die T("the form of MetaCPAN's answer has changed"), "\n";
+    $changes{"$_->{author}/$_->{release}"} = $_ for @$list;
+  }
+  for my $r (@all) {
+    $r->{changes_read} = 1;
+    my $c = $changes{"$r->{author}/$r->{name}"} or next;
+    $r->{items} = changes_items($c->{changes_text}, $r->{version});
+    $r->{changes_file} = $c->{changes_file};
+  }
+  if (!$token) { push @notes, T('The releases by %s were not compared with GitHub, because there is no GitHub token.', join ', ', @authors) if @all; return }
+  my (%text, @errors);
+  for my $r (@all) {
+    $r->{on_github} = 'unknown';
+    my $repo = $r->{resources}{repository} // {};
+    my ($name) = map { m{\bgithub\.com[/:]([\w.-]+/[\w.-]+?)(?:\.git)?/?$}i ? $1 : () } grep { defined } @$repo{qw(web url)};
+    next unless $name and $r->{items};    # without an entry on CPAN, its absence at GitHub means nothing
+    my $path = "/repos/$name/contents/" . join '/', map { uri($_) } split m{/}, $r->{changes_file};
+    if (!exists $text{$path}) {
+      my $d = eval { github($path) };    # the file on the default branch
+      if (!$d and $@ !~ /^HTTP 404/) { die $@ if $rate{stop}; push @errors, $@ =~ s/\s+\z//r }
+      $text{$path} = ref $d eq 'HASH' ? decode_base64($d->{content} // '') : '';
+    }
+    $r->{on_github} = changes_items($text{$path}, $r->{version}) ? 'yes' : 'no' if length $text{$path};
+  }
+  die join('; ', uniq(@errors)), "\n" if @errors;
+}
+
+# The items under the heading of a version in a Changes file.  Nothing if there is no such heading.
+sub changes_items {
+  my ($text, $version) = @_;
+  my $want = $version =~ s/^v|-TRIAL\d*$//gr;
+  my ($here, $open, $found, @items);
+  for my $line (split /\r?\n/, $text) {
+    my ($v) = $line =~ /^(?:#+\s*)?(?:(?:version|release|revision)\b[\s:]*)?\[?v?(\d\w*(?:\.\w+)*|\{\{\$NEXT\}\})/i;
+    if (defined $v and $v eq $want || $v =~ /[.\$]/) {
+      $here = $v eq $want;
+      $found ||= $here;
+      $open = 0;
+      next;
+    }
+    next if !$here or $line =~ /^\s*(?:[-=~*]{3,}|#+\s.*|\[[^\]]*\])\s*$/;    # lines and headings between the items
+    (my $item = $line) =~ s/^\s+|\s+$//g;
+    if (!length $item) { $open = 0 }
+    elsif ($item =~ s/^[-*+]\s+// or !$open) { push @items, $item; $open = 1 }
+    else { $items[-1] .= " $item" }
+  }
+  return $found ? \@items : undef;
 }
 
 # ---------------------------------------------------------------- Ordinary pages
@@ -688,12 +763,13 @@ sub report {
     $o .= join '', map { '- ' . clip($l[$_], 240) . "\n" } sort { $a <=> $b } head(15, @rank);
     $o .= '- ' . T('more lines: %s', @l - 15) . "\n" if @l > 15;
   }
-  if (@cpan_events or @cpan_now) {
+  if (@cpan_events or @cpan_now or @pickups) {
     $o .= "\n## CPAN" . paren(T('new releases: %s', scalar @cpan_events)) . "\n\n";
     $o .= sprintf "- %s [%s](https://metacpan.org/release/%s/%s) %s\n", when_($_->{date}), $_->{name}, $_->{author}, $_->{name}, $_->{author} for @cpan_events;
     $o .= (@cpan_events ? "\n" : '') . T('Current:') . ' ' . join(comma(), map { $_->{version}
       ? "$_->{distribution} $_->{version}" . paren(when_($_->{date}) =~ s/ .*//r) : T('%s is not on CPAN', $_->{distribution}) } @cpan_now) . "\n" if @cpan_now;
   }
+  $o .= pickup_md($_) for @pickups;
   $o .= pushes_md() if @repo_events;
   $o .= "\n## " . T('Small updates') . paren(scalar @minor) . "\n\n" . join('', map { '- ' . link_md($_) . " — $_->{why}\n" } @minor) if @minor;
   my @mine = grep { $_->{section} <= 2 && is_waiting($_) } @events;
@@ -747,6 +823,43 @@ sub branch_md {
   return '- ' . link_md($pr) . " — $what\n  - `git push https://github.com/$left->{repo}.git --delete $arg`\n";
 }
 
+sub pickup_md {
+  my ($p) = @_;
+  my @r = @{ $p->{releases} };
+  my $o = "\n### [$p->{author}](https://metacpan.org/author/$p->{author})" . paren(pickup_count($p)) . "\n\n";
+  return $o . T('None') . "\n" unless @r;
+  my $names = sub { join comma(), map { "$_->{distribution} $_->{version}" } @_ };
+  $o .= $names->(@r) . "\n";
+  $o .= "\n" if grep { $_->{on_github} || $_->{changes_read} } @r;
+  if (my @no = grep { ($_->{on_github} // '') eq 'no' } @r) { $o .= '- **' . T('Not in the Changes file on the default branch at GitHub:') . '** ' . $names->(@no) . "\n" }
+  if (my @un = grep { ($_->{on_github} // '') eq 'unknown' } @r) { $o .= '- ' . T('Could not be compared with GitHub:') . ' ' . $names->(@un) . "\n" }
+  if (my @none = grep { $_->{changes_read} && !@{ $_->{items} // [] } } @r) { $o .= '- ' . T('Nothing in Changes about this version:') . ' ' . $names->(@none) . "\n" }
+  # What several releases say in the same words is given once
+  my (%in, @order);
+  for my $r (@r) {
+    for my $item (uniq(@{ $r->{items} // [] })) {
+      my $k = lc $item =~ s/\s+/ /gr =~ s/\.$//r;
+      push @order, [ $k, $item ] if !$in{$k};
+      push @{ $in{$k} }, $r;
+    }
+  }
+  return $o unless @order;
+  $o .= "\n" . T('From Changes:') . "\n\n";
+  $o .= '- ' . md(clip($_->[1], 240)) . paren(@{ $in{ $_->[0] } } == @r ? T('all %s', scalar @r) : @{ $in{ $_->[0] } } . ': ' . $names->(@{ $in{ $_->[0] } })) . "\n" for grep { @{ $in{ $_->[0] } } > 1 } @order;
+  for my $r (@r) {
+    my @own = map { $_->[1] } grep { my $of = $in{ $_->[0] }; @$of == 1 && $of->[0] == $r } @order or next;
+    $o .= "- **$r->{distribution} $r->{version}**\n" . join '', map { '  - ' . md(clip($_, 240)) . "\n" } head(8, @own);
+    $o .= '  - ' . T('more items: %s', @own - 8) . "\n" if @own > 8;
+  }
+  return $o;
+}
+
+sub pickup_count {
+  my ($p) = @_;
+  my $n = T('since %s: %s', when_(iso($p->{from})), scalar @{ $p->{releases} });
+  return defined $forced ? $n : $n . comma() . T('not reported before: %s', $p->{new});
+}
+
 sub pushes_md {
   my $o = "\n## " . T('Pushes') . paren(T('repositories: %s', scalar @repo_events)) . "\n";
   my (@full, @side, @plain);
@@ -785,6 +898,7 @@ sub summary {
     (@branches ? T('Branches you can delete') . ': ' . @branches : ()),
     T('Not answered yet in your repositories') . ': ' . @unanswered,
     T('Changed pages') . ': ' . @page_events . comma() . T('new CPAN releases') . ': ' . @cpan_events . comma() . T('repositories pushed to') . ': ' . @repo_events,
+    (map { T('CPAN releases by %s', $_->{author}) . ' ' . pickup_count($_) } @pickups),
     T('Not read') . ': ' . @problems . ($token ? '' : paren(T('and no Discussions, because there is no token'))) . comma() . T('requests') . ": $requests";
 }
 
@@ -949,7 +1063,8 @@ sub list_places {
   $p->(T('Pushes to the repositories of these owners'), map { ref $_ ? $_->{owner} . ($_->{detail} // 1 ? '' : paren(T('only that there was one'))) : $_ } @{ $gh->{pushes} // [] });
   my $c = $cfg->{cpan} // {};
   $p->('CPAN', T('distributions beginning with: %s', join ' ', @{ $c->{prefixes} // [] }), T('authors: %s', join ' ', @{ $c->{authors} // [] }),
-    T('current release at every run: %s', join ' ', @{ $c->{show_current} // [] }));
+    T('current release at every run: %s', join ' ', @{ $c->{show_current} // [] }),
+    T('the last %s days at every run, with Changes: %s', $c->{pickup_days} // 3, join ' ', @{ $c->{pickup} // [] }));
   $p->(T('Pages'), map { "$_->{url}  " . ($_->{label} // '') } @{ $cfg->{pages} // [] });
 }
 
@@ -1023,6 +1138,8 @@ BEGIN {
     'the token is not valid or has expired' => 'トークンが無効か、期限切れです',
     'New releases on CPAN' => 'CPAN の新しい版',
     'Current releases on CPAN' => 'CPAN の今の版',
+    'Latest releases by %s' => '%s の最近の版',
+    'The releases by %s were not compared with GitHub, because there is no GitHub token.' => 'GitHub のトークンが無いので、%s の版は GitHub と比べていません。',
     "the form of MetaCPAN's answer has changed" => 'MetaCPAN の返事の形が変わっています',
     'Page %s' => 'ページ %s',
     'The page is gone (404).' => '前回はあったページが無くなった(404)',
@@ -1078,6 +1195,15 @@ BEGIN {
     'new releases: %s' => '新しい版 %s',
     'Current:' => '今の版:',
     '%s is not on CPAN' => '%s は CPAN に無い',
+    'since %s: %s' => '%s から %s 個',
+    'not reported before: %s' => '前の報告に無いもの %s',
+    'CPAN releases by %s' => 'CPAN の %s:',
+    'Not in the Changes file on the default branch at GitHub:' => 'GitHub の既定のブランチの Changes には、まだ無い版:',
+    'Could not be compared with GitHub:' => 'GitHub と比べられなかった版:',
+    'Nothing in Changes about this version:' => 'Changes に中身の無い版:',
+    'From Changes:' => 'Changes からの抜き書き:',
+    'all %s' => '%s 個すべて',
+    'more items: %s' => 'ほかに %s 項目',
     'Small updates' => '細かい更新',
     'small updates' => '細かい更新',
     'Perhaps waiting for your answer' => '自分の返事を待っているかもしれないもの',
@@ -1127,6 +1253,7 @@ BEGIN {
     'distributions beginning with: %s' => '名前の始まり: %s',
     'authors: %s' => '作者: %s',
     'current release at every run: %s' => '毎回いまの版を出す: %s',
+    'the last %s days at every run, with Changes: %s' => '最近 %s 日分を、Changes の中身と一緒に毎回出す: %s',
     'Pages' => 'ページ',
     <<'EN' => <<'JA',
 pdl_web_crawler.pl - report what is new about PDL since the last run
